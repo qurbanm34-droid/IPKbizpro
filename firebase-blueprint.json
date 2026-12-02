@@ -1,0 +1,659 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Root multi-device business account shared between Main Admin and linked counter devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Firebase Auth UID of the Main Admin owner." },
+        "ownerEmail": { "type": "string", "description": "Google email of the Main Admin." },
+        "ownerPhone": { "type": "string", "description": "Registered mobile phone number of the Main Admin." },
+        "ownerName": { "type": "string", "description": "Name of the business proprietor." },
+        "adminDeviceId": { "type": "string", "description": "Device ID of the primary admin phone." },
+        "businessName": { "type": "string", "description": "Primary business display name." },
+        "memberUids": { "type": "array", "description": "Authorized Firebase UIDs (bounded <= 25)." },
+        "memberRoles": { "type": "object", "description": "Map of UID to access mode: ADMIN, READ_WRITE, or READ_ONLY." },
+        "activeInviteToken": { "type": "string", "description": "Last consumed invite token when a device joins." },
+        "minRequiredVersionCode": { "type": "integer", "description": "Minimum APK versionCode required by Main Admin to access workspace." },
+        "latestVersionCode": { "type": "integer", "description": "Latest published APK versionCode." },
+        "latestVersionName": { "type": "string", "description": "Latest published version name (e.g. 1.3)." },
+        "forceUpdate": { "type": "boolean", "description": "Whether older versions are blocked until updated." },
+        "updateMessage": { "type": "string", "description": "Release notes shown on force-update gate." },
+        "updateDownloadUrl": { "type": "string", "description": "Optional APK or Play Store update link." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["ownerUid", "ownerPhone", "ownerName", "adminDeviceId", "businessName", "memberUids", "memberRoles", "createdAt", "updatedAt"]
+    },
+    "PhoneDirectoryEntry": {
+      "title": "PhoneDirectoryEntry",
+      "description": "Lookup record mapping normalized phone number to workspaceId for remote OTP pairing.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "businessName": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerUid", "businessName", "createdAt", "updatedAt"]
+    },
+    "QrInvite": {
+      "title": "QrInvite",
+      "description": "Single-use QR or Internet OTP invite created by Main Admin for linking a device.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "businessName": { "type": "string" },
+        "grantedPermission": { "type": "string", "enum": ["READ_ONLY", "READ_WRITE"] },
+        "mode": { "type": "string", "enum": ["QR", "OTP"] },
+        "used": { "type": "boolean" },
+        "claimedByUid": { "type": "string" },
+        "expiresAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "adminUid", "businessName", "grantedPermission", "mode", "used", "expiresAtMillis", "createdAt", "updatedAt"]
+    },
+    "WorkspaceDevice": {
+      "title": "WorkspaceDevice",
+      "description": "Individual physical device linked to a workspace with permission control.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "deviceRole": { "type": "string", "enum": ["PRIMARY_ADMIN", "SECONDARY_DEVICE"] },
+        "permissionMode": { "type": "string", "enum": ["ADMIN", "READ_WRITE", "READ_ONLY"] },
+        "phoneNumber": { "type": "string" },
+        "model": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "active": { "type": "boolean" },
+        "linkedAtMillis": { "type": "integer" },
+        "lastActiveAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "deviceName", "deviceRole", "permissionMode", "ownerUid", "active", "linkedAtMillis", "lastActiveAtMillis", "createdAt", "updatedAt"]
+    },
+    "RemotePairingRequest": {
+      "title": "RemotePairingRequest",
+      "description": "Internet pairing request from a secondary phone awaiting Main Admin approval and OTP.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "requesterUid": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "deviceModel": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "requestedRole": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "OTP_READY", "APPROVED", "REJECTED"] },
+        "grantedPermission": { "type": "string", "enum": ["READ_ONLY", "READ_WRITE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "workspaceId", "adminUid", "requesterUid", "deviceId", "deviceName", "status", "createdAt", "updatedAt"]
+    },
+    "SyncedBusiness": {
+      "title": "SyncedBusiness",
+      "description": "Business profile synced across workspace devices with soft-delete support.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "name": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "phone": { "type": "string" },
+        "address": { "type": "string" },
+        "businessType": { "type": "string" },
+        "currencySymbol": { "type": "string" },
+        "taxEnabled": { "type": "boolean" },
+        "taxRatePercent": { "type": "number" },
+        "invoiceFooter": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedByDeviceName": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "revision": { "type": "integer" },
+        "createdByUserId": { "type": "string" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "name", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedProduct": {
+      "title": "SyncedProduct",
+      "description": "Inventory product synced across devices with audit and soft delete.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "barcode": { "type": "string" },
+        "purchasePrice": { "type": "number" },
+        "salePrice": { "type": "number" },
+        "stockQuantity": { "type": "integer" },
+        "lowStockAlert": { "type": "integer" },
+        "unit": { "type": "string" },
+        "createdByDeviceId": { "type": "string" },
+        "createdByDeviceName": { "type": "string" },
+        "createdByRole": { "type": "string" },
+        "createdByUserId": { "type": "string" },
+        "revision": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedByDeviceId": { "type": "string" },
+        "deletedByDeviceName": { "type": "string" },
+        "deletedByRole": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "name", "salePrice", "stockQuantity", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedParty": {
+      "title": "SyncedParty",
+      "description": "Khata customer or supplier synced across devices with audit and soft delete.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "address": { "type": "string" },
+        "partyType": { "type": "string" },
+        "currentBalance": { "type": "number" },
+        "lastTransactionDateMillis": { "type": "integer" },
+        "createdByDeviceId": { "type": "string" },
+        "createdByDeviceName": { "type": "string" },
+        "createdByRole": { "type": "string" },
+        "createdByUserId": { "type": "string" },
+        "revision": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedByDeviceId": { "type": "string" },
+        "deletedByDeviceName": { "type": "string" },
+        "deletedByRole": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "name", "partyType", "currentBalance", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedKhataTransaction": {
+      "title": "SyncedKhataTransaction",
+      "description": "Individual Khata transaction with collector attribution and recoverable soft delete.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "partySyncId": { "type": "string" },
+        "partyName": { "type": "string" },
+        "partyType": { "type": "string" },
+        "transactionType": { "type": "string" },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "note": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "createdByDeviceId": { "type": "string" },
+        "createdByDeviceName": { "type": "string" },
+        "createdByRole": { "type": "string" },
+        "createdByUserId": { "type": "string" },
+        "revision": { "type": "integer" },
+        "collectedByLabel": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedByDeviceId": { "type": "string" },
+        "deletedByDeviceName": { "type": "string" },
+        "deletedByRole": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "partySyncId", "partyName", "transactionType", "amount", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedSale": {
+      "title": "SyncedSale",
+      "description": "POS sale invoice synced across devices with creator attribution and soft delete.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "customerSyncId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "paymentStatus": { "type": "string" },
+        "paidAmount": { "type": "number" },
+        "dueAmount": { "type": "number" },
+        "timestampMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "itemsSummaryJson": { "type": "string" },
+        "createdByDeviceId": { "type": "string" },
+        "createdByDeviceName": { "type": "string" },
+        "createdByRole": { "type": "string" },
+        "createdByUserId": { "type": "string" },
+        "revision": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedByDeviceId": { "type": "string" },
+        "deletedByDeviceName": { "type": "string" },
+        "deletedByRole": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "invoiceNumber", "grandTotal", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedExpense": {
+      "title": "SyncedExpense",
+      "description": "Business expense synced across devices with creator attribution and soft delete.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "amount": { "type": "number" },
+        "category": { "type": "string" },
+        "note": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "createdByDeviceId": { "type": "string" },
+        "createdByDeviceName": { "type": "string" },
+        "createdByRole": { "type": "string" },
+        "createdByUserId": { "type": "string" },
+        "revision": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedByDeviceId": { "type": "string" },
+        "deletedByDeviceName": { "type": "string" },
+        "deletedByRole": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "amount", "category", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedPurchase": {
+      "title": "SyncedPurchase",
+      "description": "Purchase invoice with FIFO lot metadata synced across workspace devices.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "supplierSyncId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "paymentStatus": { "type": "string" },
+        "paidAmount": { "type": "number" },
+        "dueAmount": { "type": "number" },
+        "paymentMethod": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "itemsSummaryJson": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "invoiceNumber", "grandTotal", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedSaleReturn": {
+      "title": "SyncedSaleReturn",
+      "description": "Immutable sale return preserving original invoice.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "returnNumber": { "type": "string" },
+        "originalInvoiceNumber": { "type": "string" },
+        "originalSaleSyncId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "refundAmount": { "type": "number" },
+        "refundMode": { "type": "string" },
+        "reason": { "type": "string" },
+        "itemsSummaryJson": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "returnNumber", "refundAmount", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedPurchaseReturn": {
+      "title": "SyncedPurchaseReturn",
+      "description": "Purchase return reducing supplier payables and stock.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "returnNumber": { "type": "string" },
+        "originalInvoiceNumber": { "type": "string" },
+        "originalPurchaseSyncId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "refundAmount": { "type": "number" },
+        "refundMode": { "type": "string" },
+        "reason": { "type": "string" },
+        "itemsSummaryJson": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "returnNumber", "refundAmount", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedStockMovement": {
+      "title": "SyncedStockMovement",
+      "description": "Inventory movement ledger entry.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "productSyncId": { "type": "string" },
+        "productName": { "type": "string" },
+        "movementType": { "type": "string" },
+        "previousQty": { "type": "integer" },
+        "addedQty": { "type": "integer" },
+        "deductedQty": { "type": "integer" },
+        "newQty": { "type": "integer" },
+        "unitCost": { "type": "number" },
+        "referenceType": { "type": "string" },
+        "note": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "productSyncId", "movementType", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedCashBankAccount": {
+      "title": "SyncedCashBankAccount",
+      "description": "Cash in hand or Bank account per business.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "accountName": { "type": "string" },
+        "accountType": { "type": "string" },
+        "bankName": { "type": "string" },
+        "accountNumber": { "type": "string" },
+        "openingBalance": { "type": "number" },
+        "currentBalance": { "type": "number" },
+        "isDefaultAccount": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "accountName", "accountType", "currentBalance", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedCashBankTransaction": {
+      "title": "SyncedCashBankTransaction",
+      "description": "Cash/Bank transaction with internal transfer flag.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "accountSyncId": { "type": "string" },
+        "accountName": { "type": "string" },
+        "txType": { "type": "string" },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "internalTransfer": { "type": "boolean" },
+        "referenceType": { "type": "string" },
+        "note": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "accountSyncId", "txType", "amount", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "SyncedAuditLog": {
+      "title": "SyncedAuditLog",
+      "description": "Role-tagged immutable audit trail.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "businessSyncId": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actorRole": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "action": { "type": "string" },
+        "recordType": { "type": "string" },
+        "previousValue": { "type": "string" },
+        "newValue": { "type": "string" },
+        "timestampMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "clientUpdatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "action", "recordType", "deleted", "clientUpdatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "CloudBackupSnapshot": {
+      "title": "CloudBackupSnapshot",
+      "description": "Automatic Gmail-tagged JSON backup snapshot stored inside workspace without external OAuth blocking.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "deviceId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "ownerEmail": { "type": "string" },
+        "roleType": { "type": "string", "enum": ["MASTER", "LINKED_SAVE_ONLY"] },
+        "contentHash": { "type": "string" },
+        "payloadJson": { "type": "string" },
+        "updatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "adminUid", "memberUids", "roleType", "payloadJson", "updatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "AppVersionPolicy": {
+      "title": "AppVersionPolicy",
+      "description": "Global mandatory app update policy blocking outdated APK versions.",
+      "type": "object",
+      "properties": {
+        "minRequiredVersionCode": { "type": "integer" },
+        "latestVersionCode": { "type": "integer" },
+        "latestVersionName": { "type": "string" },
+        "forceUpdate": { "type": "boolean" },
+        "updateMessage": { "type": "string" },
+        "downloadUrl": { "type": "string" }
+      }
+    },
+    "SyncedDiaryEntry": {
+      "title": "SyncedDiaryEntry",
+      "description": "Synced business diary note and reminder entry.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array", "items": { "type": "string" } },
+        "businessSyncId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "category": { "type": "string" },
+        "partyName": { "type": "string" },
+        "amount": { "type": "number" },
+        "entryTimestamp": { "type": "integer" },
+        "reminderTimestamp": { "type": "integer" },
+        "reminderEnabled": { "type": "boolean" },
+        "completed": { "type": "boolean" },
+        "priority": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "revision": { "type": "integer" },
+        "clientUpdatedAtMillis": { "type": "integer" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "businessSyncId", "title", "category", "amount", "entryTimestamp", "reminderEnabled", "completed", "priority", "deleted", "clientUpdatedAtMillis"]
+    },
+    "DeletionTombstone": {
+      "title": "DeletionTombstone",
+      "description": "Admin-issued permanent deletion marker preventing purged records from being resurrected by offline caches, snapshots, or linked devices.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "memberUids": { "type": "array", "items": { "type": "string" } },
+        "entityType": { "type": "string" },
+        "businessSyncId": { "type": "string" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByDeviceId": { "type": "string" },
+        "deletedByUserId": { "type": "string" },
+        "deletedByUserName": { "type": "string" },
+        "deletedByGmail": { "type": "string" },
+        "deletedByDeviceModel": { "type": "string" },
+        "summaryLabel": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncId", "workspaceId", "adminUid", "memberUids", "entityType", "deletedAtMillis", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Shared multi-device workspace root with member list and per-member permissions."
+    },
+    "/phone_directory/{phoneKey}": {
+      "schema": { "$ref": "#/entities/PhoneDirectoryEntry" },
+      "description": "Exact-match phone lookup directory for remote OTP pairing requests."
+    },
+    "/qr_invites/{inviteToken}": {
+      "schema": { "$ref": "#/entities/QrInvite" },
+      "description": "Single-use QR or OTP invite tokens issued by Main Admin."
+    },
+    "/workspaces/{workspaceId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceDevice" },
+      "description": "Linked devices and their Read-Only / Read-Write permission states."
+    },
+    "/workspaces/{workspaceId}/pairing_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/RemotePairingRequest" },
+      "description": "Real-time OTP/approval pairing requests sent over internet to Main Admin."
+    },
+    "/workspaces/{workspaceId}/businesses/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedBusiness" },
+      "description": "Synced business profiles."
+    },
+    "/workspaces/{workspaceId}/products/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedProduct" },
+      "description": "Synced stock products."
+    },
+    "/workspaces/{workspaceId}/parties/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedParty" },
+      "description": "Synced Khata customers and suppliers."
+    },
+    "/workspaces/{workspaceId}/khata_transactions/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedKhataTransaction" },
+      "description": "Synced Khata ledger transactions with attribution and recoverable trash state."
+    },
+    "/workspaces/{workspaceId}/sales/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedSale" },
+      "description": "Synced POS sale invoices."
+    },
+    "/workspaces/{workspaceId}/expenses/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedExpense" },
+      "description": "Synced shop expenses."
+    },
+    "/workspaces/{workspaceId}/purchases/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedPurchase" },
+      "description": "Synced supplier purchase invoices."
+    },
+    "/workspaces/{workspaceId}/sale_returns/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedSaleReturn" },
+      "description": "Synced customer sale returns."
+    },
+    "/workspaces/{workspaceId}/purchase_returns/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedPurchaseReturn" },
+      "description": "Synced supplier purchase returns."
+    },
+    "/workspaces/{workspaceId}/stock_movements/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedStockMovement" },
+      "description": "Synced inventory stock movements."
+    },
+    "/workspaces/{workspaceId}/cash_bank_accounts/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedCashBankAccount" },
+      "description": "Synced cash and bank accounts."
+    },
+    "/workspaces/{workspaceId}/cash_bank_transactions/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedCashBankTransaction" },
+      "description": "Synced cash and bank transactions."
+    },
+    "/workspaces/{workspaceId}/audit_logs/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedAuditLog" },
+      "description": "Synced ERP audit logs."
+    },
+    "/workspaces/{workspaceId}/diary_entries/{syncId}": {
+      "schema": { "$ref": "#/entities/SyncedDiaryEntry" },
+      "description": "Synced business diary notes and reminders."
+    },
+    "/workspaces/{workspaceId}/deleted_tombstones/{syncId}": {
+      "schema": { "$ref": "#/entities/DeletionTombstone" },
+      "description": "Permanent deletion tombstones propagated from Main Admin to block record resurrection across devices."
+    },
+    "/workspaces/{workspaceId}/cloud_backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackupSnapshot" },
+      "description": "Gmail-tagged Master and Linked Save-Only automatic backup snapshots."
+    },
+    "/app_config/version_policy": {
+      "schema": { "$ref": "#/entities/AppVersionPolicy" },
+      "description": "Global force-update release policy document."
+    }
+  }
+}

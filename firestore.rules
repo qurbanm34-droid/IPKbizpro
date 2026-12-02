@@ -1,0 +1,817 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptInt(data, field) {
+      return !(field in data) || data[field] is int;
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function hasValidTimestamps(data) {
+      return data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function hasValidMemberList(data) {
+      return data.memberUids is list &&
+             data.memberUids.size() >= 1 &&
+             data.memberUids.size() <= 60 &&
+             data.adminUid in data.memberUids;
+    }
+
+    function wsPath(workspaceId) {
+      return /databases/$(database)/documents/workspaces/$(workspaceId);
+    }
+
+    function isWorkspaceAdmin(workspaceId) {
+      return isSignedIn() &&
+             exists(wsPath(workspaceId)) &&
+             get(wsPath(workspaceId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isSignedIn() &&
+             exists(wsPath(workspaceId)) &&
+             (
+               get(wsPath(workspaceId)).data.ownerUid == request.auth.uid ||
+               request.auth.uid in get(wsPath(workspaceId)).data.memberUids
+             );
+    }
+
+    function canWriteWorkspace(workspaceId) {
+      return isSignedIn() &&
+             exists(wsPath(workspaceId)) &&
+             (
+               get(wsPath(workspaceId)).data.ownerUid == request.auth.uid ||
+               (
+                 request.auth.uid in get(wsPath(workspaceId)).data.memberUids &&
+                 get(wsPath(workspaceId)).data.memberRoles[request.auth.uid] == 'READ_WRITE'
+               )
+             );
+    }
+
+    function canRestoreWorkspace(workspaceId) {
+      let ws = get(wsPath(workspaceId)).data;
+      return isSignedIn() &&
+             exists(wsPath(workspaceId)) &&
+             (
+               ws.ownerUid == request.auth.uid ||
+               (
+                 request.auth.uid in ws.memberUids &&
+                 ws.memberRoles[request.auth.uid] == 'READ_WRITE' &&
+                 'restoreUids' in ws &&
+                 ws.restoreUids is list &&
+                 request.auth.uid in ws.restoreUids
+               )
+             );
+    }
+
+    function canPermanentDeleteWorkspace(workspaceId) {
+      let ws = get(wsPath(workspaceId)).data;
+      return isSignedIn() &&
+             exists(wsPath(workspaceId)) &&
+             (
+               ws.ownerUid == request.auth.uid ||
+               (
+                 request.auth.uid in ws.memberUids &&
+                 ws.memberRoles[request.auth.uid] == 'READ_WRITE' &&
+                 'permanentDeleteUids' in ws &&
+                 ws.permanentDeleteUids is list &&
+                 request.auth.uid in ws.permanentDeleteUids
+               )
+             );
+    }
+
+    function isValidSyncBase(data, workspaceId) {
+      return isValidId(data.syncId) &&
+             data.workspaceId == workspaceId &&
+             isValidId(data.adminUid) &&
+             hasValidMemberList(data) &&
+             data.deleted is bool &&
+             isOptString(data, 'deletedByDeviceId', 128) &&
+             isOptString(data, 'deletedByDeviceName', 120) &&
+             isOptString(data, 'deletedByRole', 80) &&
+             isOptString(data, 'deletedByUserName', 120) &&
+             isOptString(data, 'deletedByGmail', 200) &&
+             isOptString(data, 'deletedByDeviceModel', 120) &&
+             isOptInt(data, 'deletedAtMillis') &&
+             data.clientUpdatedAtMillis is int &&
+             isOptInt(data, 'revision') &&
+             isOptString(data, 'createdByDeviceId', 128) &&
+             isOptString(data, 'createdByDeviceName', 120) &&
+             isOptString(data, 'createdByRole', 80) &&
+             isOptString(data, 'createdByUserId', 128) &&
+             isOptString(data, 'createdByUserName', 120) &&
+             isOptString(data, 'createdByGmail', 200) &&
+             isOptString(data, 'createdByDeviceModel', 120) &&
+             hasValidTimestamps(data);
+    }
+
+    function isVerifiedWorkspaceOwnerByEmail(data) {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             'ownerEmail' in data &&
+             data.ownerEmail is string &&
+             data.ownerEmail.size() > 0 &&
+             request.auth.token.email == data.ownerEmail;
+    }
+
+    // --- ENTITY VALIDATION HELPERS ---
+    function isValidWorkspace(data) {
+      return isValidId(data.ownerUid) &&
+             isOptString(data, 'ownerEmail', 200) &&
+             data.ownerPhone is string && data.ownerPhone.size() <= 40 &&
+             data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120 &&
+             isValidId(data.adminDeviceId) &&
+             data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 150 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 60 &&
+             data.ownerUid in data.memberUids &&
+             data.memberRoles is map &&
+             data.memberRoles[data.ownerUid] == 'ADMIN' &&
+             (!('restoreUids' in data) || (data.restoreUids is list && data.restoreUids.size() <= 60)) &&
+             (!('permanentDeleteUids' in data) || (data.permanentDeleteUids is list && data.permanentDeleteUids.size() <= 60)) &&
+             isOptString(data, 'activeInviteToken', 128) &&
+             isOptInt(data, 'minRequiredVersionCode') &&
+             isOptInt(data, 'latestVersionCode') &&
+             isOptString(data, 'latestVersionName', 40) &&
+             isOptBool(data, 'forceUpdate') &&
+             isOptString(data, 'updateMessage', 500) &&
+             isOptString(data, 'updateDownloadUrl', 500) &&
+             hasValidTimestamps(data);
+    }
+
+    function isValidJoinByInvite(workspaceId) {
+      let token = incoming().activeInviteToken;
+      let invPath = /databases/$(database)/documents/qr_invites/$(token);
+      return incoming().ownerUid == existing().ownerUid &&
+             incoming().createdAt == existing().createdAt &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberRoles', 'activeInviteToken', 'updatedAt']) &&
+             'activeInviteToken' in incoming() &&
+             isValidId(token) &&
+             exists(invPath) &&
+             get(invPath).data.workspaceId == workspaceId &&
+             get(invPath).data.used == false &&
+             (
+               ('maxUses' in get(invPath).data && 'useCount' in get(invPath).data &&
+                get(invPath).data.useCount < get(invPath).data.maxUses &&
+                getAfter(invPath).data.useCount == get(invPath).data.useCount + 1) ||
+               (!('maxUses' in get(invPath).data) && getAfter(invPath).data.used == true)
+             ) &&
+             request.auth.uid in incoming().memberUids &&
+             incoming().memberUids.hasAll(existing().memberUids) &&
+             incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+             incoming().memberRoles.diff(existing().memberRoles).affectedKeys().hasOnly([request.auth.uid]) &&
+             incoming().memberRoles[request.auth.uid] == get(invPath).data.grantedPermission;
+    }
+
+    function isValidPhoneDirectory(data) {
+      return isValidId(data.workspaceId) &&
+             isValidId(data.ownerUid) &&
+             data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 150 &&
+             isOptString(data, 'ownerName', 120) &&
+             hasValidTimestamps(data);
+    }
+
+    function isValidQrInvite(data) {
+      return isValidId(data.workspaceId) &&
+             isValidId(data.adminUid) &&
+             data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 150 &&
+             data.grantedPermission in ['READ_ONLY', 'READ_WRITE'] &&
+             data.mode in ['QR', 'OTP'] &&
+             data.used is bool &&
+             isOptInt(data, 'maxUses') &&
+             isOptInt(data, 'useCount') &&
+             (!('maxUses' in data) || (data.maxUses >= 1 && data.maxUses <= 60)) &&
+             (!('useCount' in data) || (data.useCount >= 0 && data.useCount <= 60)) &&
+             isOptString(data, 'claimedByUid', 128) &&
+             data.expiresAtMillis is int &&
+             hasValidTimestamps(data);
+    }
+
+    function isValidWorkspaceDevice(data) {
+      return isValidId(data.deviceId) &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             data.deviceRole in ['PRIMARY_ADMIN', 'SECONDARY_DEVICE'] &&
+             data.permissionMode in ['ADMIN', 'READ_WRITE', 'READ_ONLY'] &&
+             isOptString(data, 'phoneNumber', 40) &&
+             isOptString(data, 'model', 120) &&
+             isOptString(data, 'userName', 120) &&
+             isOptString(data, 'userGmail', 200) &&
+             isValidId(data.ownerUid) &&
+             data.active is bool &&
+             isOptBool(data, 'canRestoreDeleted') &&
+             isOptBool(data, 'canPermanentDelete') &&
+             data.linkedAtMillis is int &&
+             data.lastActiveAtMillis is int &&
+             hasValidTimestamps(data);
+    }
+
+    function isValidPairingRequest(data, workspaceId) {
+      return isValidId(data.requestId) &&
+             data.workspaceId == workspaceId &&
+             isValidId(data.adminUid) &&
+             isValidId(data.requesterUid) &&
+             isValidId(data.deviceId) &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             isOptString(data, 'deviceModel', 120) &&
+             isOptString(data, 'phoneNumber', 40) &&
+             isOptString(data, 'requestedRole', 80) &&
+             data.status in ['PENDING', 'OTP_READY', 'APPROVED', 'REJECTED'] &&
+             (!('grantedPermission' in data) || data.grantedPermission in ['READ_ONLY', 'READ_WRITE']) &&
+             hasValidTimestamps(data);
+    }
+
+    function isValidSyncedBusiness(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+             isOptString(data, 'ownerName', 120) &&
+             isOptString(data, 'phone', 40) &&
+             isOptString(data, 'address', 300) &&
+             isOptString(data, 'businessType', 100) &&
+             isOptString(data, 'currencySymbol', 16) &&
+             isOptBool(data, 'taxEnabled') &&
+             (!('taxRatePercent' in data) || data.taxRatePercent is number) &&
+             isOptString(data, 'invoiceFooter', 300);
+    }
+
+    function isValidSyncedProduct(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             isOptString(data, 'category', 100) &&
+             isOptString(data, 'barcode', 100) &&
+             (!('purchasePrice' in data) || data.purchasePrice is number) &&
+             data.salePrice is number && data.salePrice >= 0 &&
+             data.stockQuantity is int &&
+             isOptInt(data, 'lowStockAlert') &&
+             isOptString(data, 'unit', 40) &&
+             isOptString(data, 'stockListName', 100);
+    }
+
+    function isValidSyncedParty(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+             isOptString(data, 'phone', 40) &&
+             isOptString(data, 'address', 300) &&
+             data.partyType in ['CUSTOMER', 'SUPPLIER'] &&
+             data.currentBalance is number &&
+             isOptInt(data, 'lastTransactionDateMillis');
+    }
+
+    function isValidSyncedKhataTx(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             isValidId(data.partySyncId) &&
+             data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 150 &&
+             isOptString(data, 'partyType', 40) &&
+             data.transactionType in ['GAVE_CREDIT', 'RECEIVED_PAYMENT'] &&
+             data.amount is number && data.amount >= 0 &&
+             (!('balanceAfter' in data) || data.balanceAfter is number) &&
+             isOptString(data, 'note', 500) &&
+             isOptInt(data, 'timestampMillis') &&
+             isOptString(data, 'collectedByLabel', 120);
+    }
+
+    function isValidSyncedSale(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 80 &&
+             isOptString(data, 'customerSyncId', 128) &&
+             isOptString(data, 'customerName', 150) &&
+             (!('subtotal' in data) || data.subtotal is number) &&
+             (!('discountAmount' in data) || data.discountAmount is number) &&
+             (!('taxAmount' in data) || data.taxAmount is number) &&
+             data.grandTotal is number && data.grandTotal >= 0 &&
+             isOptString(data, 'paymentStatus', 60) &&
+             (!('paidAmount' in data) || data.paidAmount is number) &&
+             (!('dueAmount' in data) || data.dueAmount is number) &&
+             isOptInt(data, 'timestampMillis') &&
+             isOptString(data, 'note', 500) &&
+             isOptString(data, 'itemsSummaryJson', 50000);
+    }
+
+    function isValidSyncedExpense(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.amount is number && data.amount >= 0 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+             isOptString(data, 'note', 500) &&
+             isOptInt(data, 'timestampMillis');
+    }
+
+    function isValidSyncedPurchase(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 80 &&
+             isOptString(data, 'supplierSyncId', 128) &&
+             isOptString(data, 'supplierName', 150) &&
+             (!('subtotal' in data) || data.subtotal is number) &&
+             (!('discountAmount' in data) || data.discountAmount is number) &&
+             (!('taxAmount' in data) || data.taxAmount is number) &&
+             data.grandTotal is number && data.grandTotal >= 0 &&
+             isOptString(data, 'paymentStatus', 60) &&
+             (!('paidAmount' in data) || data.paidAmount is number) &&
+             (!('dueAmount' in data) || data.dueAmount is number) &&
+             isOptString(data, 'paymentMethod', 40) &&
+             isOptInt(data, 'timestampMillis') &&
+             isOptString(data, 'note', 500) &&
+             isOptString(data, 'itemsSummaryJson', 50000);
+    }
+
+    function isValidSyncedReturn(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.returnNumber is string && data.returnNumber.size() >= 1 && data.returnNumber.size() <= 80 &&
+             isOptString(data, 'originalInvoiceNumber', 80) &&
+             isOptString(data, 'originalSaleSyncId', 128) &&
+             isOptString(data, 'originalPurchaseSyncId', 128) &&
+             isOptString(data, 'customerName', 150) &&
+             isOptString(data, 'supplierName', 150) &&
+             data.refundAmount is number && data.refundAmount >= 0 &&
+             isOptString(data, 'refundMode', 60) &&
+             isOptString(data, 'reason', 300) &&
+             isOptString(data, 'itemsSummaryJson', 50000) &&
+             isOptInt(data, 'timestampMillis');
+    }
+
+    function isValidSyncedStockMovement(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             isValidId(data.productSyncId) &&
+             isOptString(data, 'productName', 200) &&
+             data.movementType is string && data.movementType.size() >= 1 && data.movementType.size() <= 40 &&
+             data.previousQty is int &&
+             data.addedQty is int &&
+             data.deductedQty is int &&
+             data.newQty is int &&
+             (!('unitCost' in data) || data.unitCost is number) &&
+             isOptString(data, 'referenceType', 60) &&
+             isOptString(data, 'note', 400) &&
+             isOptInt(data, 'timestampMillis');
+    }
+
+    function isValidSyncedCashBankAccount(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.accountName is string && data.accountName.size() >= 1 && data.accountName.size() <= 150 &&
+             data.accountType in ['CASH', 'BANK'] &&
+             isOptString(data, 'bankName', 120) &&
+             isOptString(data, 'accountNumber', 80) &&
+             (!('openingBalance' in data) || data.openingBalance is number) &&
+             data.currentBalance is number &&
+             isOptBool(data, 'isDefaultAccount');
+    }
+
+    function isValidSyncedCashBankTransaction(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             isValidId(data.accountSyncId) &&
+             isOptString(data, 'accountName', 150) &&
+             data.txType is string && data.txType.size() >= 1 && data.txType.size() <= 40 &&
+             data.amount is number && data.amount >= 0 &&
+             (!('balanceAfter' in data) || data.balanceAfter is number) &&
+             isOptBool(data, 'internalTransfer') &&
+             isOptString(data, 'referenceType', 60) &&
+             isOptString(data, 'note', 400) &&
+             isOptInt(data, 'timestampMillis');
+    }
+
+    function isValidSyncedAuditLog(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             isOptString(data, 'actorName', 120) &&
+             isOptString(data, 'actorRole', 60) &&
+             isOptString(data, 'deviceId', 128) &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+             data.recordType is string && data.recordType.size() >= 1 && data.recordType.size() <= 60 &&
+             isOptString(data, 'previousValue', 400) &&
+             isOptString(data, 'newValue', 400) &&
+             isOptInt(data, 'timestampMillis');
+    }
+
+    function isValidSyncedDiaryEntry(data, workspaceId) {
+      return isValidSyncBase(data, workspaceId) &&
+             isValidId(data.businessSyncId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 150 &&
+             isOptString(data, 'content', 2000) &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+             isOptString(data, 'partyName', 150) &&
+             data.amount is number && data.amount >= 0 &&
+             data.entryTimestamp is int &&
+             isOptInt(data, 'reminderTimestamp') &&
+             data.reminderEnabled is bool &&
+             data.completed is bool &&
+             data.priority is string && data.priority.size() >= 1 && data.priority.size() <= 20;
+    }
+
+    function isValidDeletionTombstone(data, workspaceId) {
+      return isValidId(data.syncId) &&
+             data.workspaceId == workspaceId &&
+             isValidId(data.adminUid) &&
+             hasValidMemberList(data) &&
+             data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 48 &&
+             isOptString(data, 'businessSyncId', 128) &&
+             data.deletedAtMillis is int &&
+             isOptString(data, 'deletedByDeviceId', 128) &&
+             isOptString(data, 'deletedByUserId', 128) &&
+             isOptString(data, 'deletedByUserName', 120) &&
+             isOptString(data, 'deletedByGmail', 200) &&
+             isOptString(data, 'deletedByDeviceModel', 120) &&
+             isOptString(data, 'summaryLabel', 200) &&
+             hasValidTimestamps(data);
+    }
+
+    // Shared helper for synced business data subcollections
+    function canMutateSyncedRecord(workspaceId) {
+      return isWorkspaceAdmin(workspaceId) ||
+             (
+               canWriteWorkspace(workspaceId) &&
+               incoming().adminUid == existing().adminUid &&
+               incoming().workspaceId == existing().workspaceId &&
+               incoming().syncId == existing().syncId &&
+               incoming().createdAt == existing().createdAt &&
+               // Main Admin or admin-authorized devices (restoreUids) may recover (deleted: true -> false)
+               (!(existing().deleted == true && incoming().deleted == false) || canRestoreWorkspace(workspaceId)) &&
+               // Linked devices cannot tamper with memberUids
+               incoming().memberUids == existing().memberUids
+             );
+    }
+
+    // --- COLLECTIONS ---
+
+    function isValidOwnerEmailRecovery() {
+      return isVerifiedWorkspaceOwnerByEmail(existing()) &&
+             incoming().ownerEmail == existing().ownerEmail &&
+             incoming().ownerUid == request.auth.uid &&
+             incoming().createdAt == existing().createdAt &&
+             request.auth.uid in incoming().memberUids &&
+             incoming().memberUids.hasAll(existing().memberUids) &&
+             incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+             incoming().memberRoles[request.auth.uid] == 'ADMIN' &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['ownerUid', 'adminDeviceId', 'memberUids', 'memberRoles', 'updatedAt']);
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isSignedIn() && isValidId(workspaceId) &&
+                    (resource == null || existing().ownerUid == request.auth.uid || request.auth.uid in existing().memberUids || isVerifiedWorkspaceOwnerByEmail(existing()));
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.memberUids || isVerifiedWorkspaceOwnerByEmail(resource.data));
+
+      allow create: if isSignedIn() && isValidId(workspaceId) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().keys().hasAll(['ownerUid', 'ownerPhone', 'ownerName', 'adminDeviceId', 'businessName', 'memberUids', 'memberRoles', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerUid', 'ownerEmail', 'ownerPhone', 'ownerName', 'adminDeviceId', 'businessName', 'memberUids', 'memberRoles', 'restoreUids', 'permanentDeleteUids', 'activeInviteToken', 'minRequiredVersionCode', 'latestVersionCode', 'latestVersionName', 'forceUpdate', 'updateMessage', 'updateDownloadUrl', 'createdAt', 'updatedAt']) &&
+                       isValidWorkspace(incoming());
+
+      allow update: if isSignedIn() && isValidId(workspaceId) && isValidWorkspace(incoming()) && (
+                       (
+                         existing().ownerUid == request.auth.uid &&
+                         incoming().ownerUid == existing().ownerUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'ownerPhone', 'ownerName', 'adminDeviceId', 'businessName', 'memberUids', 'memberRoles', 'restoreUids', 'permanentDeleteUids', 'minRequiredVersionCode', 'latestVersionCode', 'latestVersionName', 'forceUpdate', 'updateMessage', 'updateDownloadUrl', 'updatedAt'])
+                       ) ||
+                       isValidJoinByInvite(workspaceId) ||
+                       isValidOwnerEmailRecovery()
+                    );
+
+      allow delete: if isSignedIn() && isValidId(workspaceId) && existing().ownerUid == request.auth.uid;
+
+      // Linked Devices Subcollection
+      match /devices/{deviceId} {
+        allow get: if isValidId(deviceId) && isWorkspaceMember(workspaceId);
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+        allow create: if isValidId(deviceId) &&
+                         isWorkspaceMember(workspaceId) &&
+                         isValidWorkspaceDevice(incoming()) &&
+                         hasValidMemberList(incoming()) &&
+                         incoming().keys().hasAll(['deviceId', 'deviceName', 'deviceRole', 'permissionMode', 'ownerUid', 'active', 'linkedAtMillis', 'lastActiveAtMillis', 'memberUids', 'adminUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['deviceId', 'deviceName', 'deviceRole', 'permissionMode', 'canRestoreDeleted', 'canPermanentDelete', 'phoneNumber', 'model', 'userName', 'userGmail', 'ownerUid', 'active', 'linkedAtMillis', 'lastActiveAtMillis', 'memberUids', 'adminUid', 'createdAt', 'updatedAt']) &&
+                         (isWorkspaceAdmin(workspaceId) || (incoming().ownerUid == request.auth.uid && incoming().deviceRole == 'SECONDARY_DEVICE' && (!('canRestoreDeleted' in incoming()) || incoming().canRestoreDeleted == false) && (!('canPermanentDelete' in incoming()) || incoming().canPermanentDelete == false)));
+
+        allow update: if isValidId(deviceId) &&
+                         isWorkspaceMember(workspaceId) &&
+                         isValidWorkspaceDevice(incoming()) &&
+                         hasValidMemberList(incoming()) &&
+                         incoming().deviceId == existing().deviceId &&
+                         incoming().ownerUid == existing().ownerUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (
+                             isWorkspaceAdmin(workspaceId) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'deviceRole', 'permissionMode', 'canRestoreDeleted', 'canPermanentDelete', 'phoneNumber', 'model', 'userName', 'userGmail', 'active', 'lastActiveAtMillis', 'memberUids', 'updatedAt'])
+                           ) ||
+                           (
+                             existing().ownerUid == request.auth.uid &&
+                             incoming().permissionMode == existing().permissionMode &&
+                             incoming().active == existing().active &&
+                             (!('canRestoreDeleted' in incoming()) || (!('canRestoreDeleted' in existing()) && incoming().canRestoreDeleted == false) || incoming().canRestoreDeleted == existing().canRestoreDeleted) &&
+                             (!('canPermanentDelete' in incoming()) || (!('canPermanentDelete' in existing()) && incoming().canPermanentDelete == false) || incoming().canPermanentDelete == existing().canPermanentDelete) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'model', 'userName', 'userGmail', 'lastActiveAtMillis', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isValidId(deviceId) && isWorkspaceAdmin(workspaceId);
+      }
+
+      // Remote OTP / Approval Pairing Requests Subcollection
+      match /pairing_requests/{requestId} {
+        allow get: if isSignedIn() && isValidId(requestId) &&
+                      (isWorkspaceAdmin(workspaceId) || (resource != null && existing().requesterUid == request.auth.uid));
+        allow list: if isSignedIn() && (resource.data.adminUid == request.auth.uid || resource.data.requesterUid == request.auth.uid);
+
+        allow create: if isSignedIn() && isValidId(requestId) &&
+                         incoming().requesterUid == request.auth.uid &&
+                         incoming().status == 'PENDING' &&
+                         incoming().keys().hasAll(['requestId', 'workspaceId', 'adminUid', 'requesterUid', 'deviceId', 'deviceName', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['requestId', 'workspaceId', 'adminUid', 'requesterUid', 'deviceId', 'deviceName', 'deviceModel', 'phoneNumber', 'requestedRole', 'status', 'grantedPermission', 'createdAt', 'updatedAt']) &&
+                         isValidPairingRequest(incoming(), workspaceId) &&
+                         exists(wsPath(workspaceId)) &&
+                         get(wsPath(workspaceId)).data.ownerUid == incoming().adminUid;
+
+        allow update: if isSignedIn() && isValidId(requestId) &&
+                         isValidPairingRequest(incoming(), workspaceId) &&
+                         isWorkspaceAdmin(workspaceId) &&
+                         incoming().requestId == existing().requestId &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().requesterUid == existing().requesterUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'grantedPermission', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(requestId) &&
+                         (isWorkspaceAdmin(workspaceId) || existing().requesterUid == request.auth.uid);
+      }
+
+      // Synced Businesses
+      match /businesses/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedBusiness(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedBusiness(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Products
+      match /products/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedProduct(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedProduct(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Customers & Suppliers
+      match /parties/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedParty(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedParty(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Khata Transactions
+      match /khata_transactions/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedKhataTx(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedKhataTx(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Sales
+      match /sales/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedSale(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedSale(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Expenses
+      match /expenses/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedExpense(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedExpense(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Purchases
+      match /purchases/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedPurchase(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedPurchase(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Sale Returns
+      match /sale_returns/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedReturn(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedReturn(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Purchase Returns
+      match /purchase_returns/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedReturn(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedReturn(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Stock Movements
+      match /stock_movements/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedStockMovement(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedStockMovement(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Cash & Bank Accounts
+      match /cash_bank_accounts/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedCashBankAccount(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedCashBankAccount(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Cash & Bank Transactions
+      match /cash_bank_transactions/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedCashBankTransaction(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedCashBankTransaction(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Synced Audit Logs
+      match /audit_logs/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedAuditLog(incoming(), workspaceId);
+        allow update: if false;
+        allow delete: if isValidId(syncId) && isWorkspaceAdmin(workspaceId);
+      }
+
+      // Synced Diary Entries & Reminders
+      match /diary_entries/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canWriteWorkspace(workspaceId) && isValidSyncedDiaryEntry(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && isValidSyncedDiaryEntry(incoming(), workspaceId) && canMutateSyncedRecord(workspaceId);
+        allow delete: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId);
+      }
+
+      // Permanent Deletion Tombstones (Admin or Admin-authorized devices; prevents resurrected records across devices)
+      match /deleted_tombstones/{syncId} {
+        allow get: if isSignedIn() && isValidId(syncId) && ((resource == null && isWorkspaceMember(workspaceId)) || (resource != null && request.auth.uid in existing().memberUids));
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow create: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId) && isValidDeletionTombstone(incoming(), workspaceId);
+        allow update: if isValidId(syncId) && canPermanentDeleteWorkspace(workspaceId) && isValidDeletionTombstone(incoming(), workspaceId) && incoming().createdAt == existing().createdAt;
+        allow delete: if isValidId(syncId) && isWorkspaceAdmin(workspaceId);
+      }
+
+      // Cloud Vault Backups (Gmail-tagged Master & Linked Save-Only Snapshots, zero OAuth verification prompt)
+      match /cloud_backups/{backupId} {
+        allow get: if isSignedIn() && isValidId(backupId) && (
+          (resource == null && (isWorkspaceMember(workspaceId) || isVerifiedWorkspaceOwnerByEmail(get(wsPath(workspaceId)).data))) ||
+          (resource != null && (request.auth.uid in existing().memberUids || isVerifiedWorkspaceOwnerByEmail(existing()) || isVerifiedWorkspaceOwnerByEmail(get(wsPath(workspaceId)).data)))
+        );
+        allow list: if isSignedIn() && (
+          request.auth.uid in resource.data.memberUids ||
+          isVerifiedWorkspaceOwnerByEmail(resource.data) ||
+          isVerifiedWorkspaceOwnerByEmail(get(wsPath(workspaceId)).data)
+        );
+        allow create, update: if isValidId(backupId) &&
+                                 canWriteWorkspace(workspaceId) &&
+                                 incoming().workspaceId == workspaceId &&
+                                 isValidId(incoming().adminUid) &&
+                                 hasValidMemberList(incoming()) &&
+                                 isOptString(incoming(), 'deviceId', 128) &&
+                                 isOptString(incoming(), 'deviceName', 120) &&
+                                 isOptString(incoming(), 'ownerEmail', 200) &&
+                                 incoming().roleType in ['MASTER', 'LINKED_SAVE_ONLY'] &&
+                                 (incoming().roleType != 'MASTER' || isWorkspaceAdmin(workspaceId)) &&
+                                 isOptString(incoming(), 'contentHash', 128) &&
+                                 incoming().payloadJson is string &&
+                                 incoming().payloadJson.size() >= 2 &&
+                                 incoming().payloadJson.size() <= 950000 &&
+                                 incoming().updatedAtMillis is int &&
+                                 hasValidTimestamps(incoming());
+        allow delete: if isValidId(backupId) && isWorkspaceAdmin(workspaceId);
+      }
+    }
+
+    // Global App Version Policy (Read-only for clients; blocks outdated installs before use)
+    match /app_config/{docId} {
+      allow get: if docId == 'version_policy';
+      allow list, write: if false;
+    }
+
+    // Phone Directory (Exact lookup only, no list)
+    match /phone_directory/{phoneKey} {
+      allow get: if isSignedIn() && isValidId(phoneKey);
+      allow list: if false;
+      allow create, update: if isSignedIn() && isValidId(phoneKey) &&
+                               incoming().ownerUid == request.auth.uid &&
+                               isValidPhoneDirectory(incoming());
+      allow delete: if isSignedIn() && isValidId(phoneKey) && existing().ownerUid == request.auth.uid;
+    }
+
+    // QR & OTP Invites (Supports single-use remote OTPs & multi-use 10+ device Admin QR/PINs)
+    match /qr_invites/{inviteToken} {
+      allow get: if isSignedIn() && isValidId(inviteToken);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(inviteToken) &&
+                       incoming().adminUid == request.auth.uid &&
+                       isValidQrInvite(incoming()) &&
+                       isWorkspaceAdmin(incoming().workspaceId);
+      allow update: if isSignedIn() && isValidId(inviteToken) && isValidQrInvite(incoming()) && (
+                       isWorkspaceAdmin(existing().workspaceId) ||
+                       (
+                         existing().used == false &&
+                         incoming().claimedByUid == request.auth.uid &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().adminUid == existing().adminUid &&
+                         incoming().grantedPermission == existing().grantedPermission &&
+                         incoming().mode == existing().mode &&
+                         incoming().expiresAtMillis == existing().expiresAtMillis &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (
+                             'maxUses' in existing() && 'useCount' in existing() &&
+                             incoming().maxUses == existing().maxUses &&
+                             existing().useCount < existing().maxUses &&
+                             incoming().useCount == existing().useCount + 1 &&
+                             incoming().used == (incoming().useCount >= existing().maxUses) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['used', 'useCount', 'claimedByUid', 'updatedAt'])
+                           ) ||
+                           (
+                             !('maxUses' in existing()) &&
+                             incoming().used == true &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['used', 'claimedByUid', 'updatedAt'])
+                           )
+                         )
+                       )
+                    );
+      allow delete: if isSignedIn() && isValidId(inviteToken) && isWorkspaceAdmin(existing().workspaceId);
+    }
+
+    // Escrow Recovery Vault (Exact get by Gmail hash key only — zero enumeration, owner-verified)
+    match /recovery_vault/{vaultKey} {
+      allow get: if isSignedIn() && isValidId(vaultKey) && (
+        resource == null ||
+        resource.data.ownerUid == request.auth.uid ||
+        isVerifiedWorkspaceOwnerByEmail(resource.data)
+      );
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+                               isValidId(vaultKey) &&
+                               incoming().ownerUid == request.auth.uid &&
+                               isOptString(incoming(), 'ownerEmail', 200) &&
+                               isOptString(incoming(), 'workspaceId', 128) &&
+                               isOptString(incoming(), 'businessName', 150) &&
+                               incoming().snapshotJson is string &&
+                               incoming().snapshotJson.size() >= 2 &&
+                               incoming().snapshotJson.size() <= 950000 &&
+                               incoming().updatedAtMillis is int &&
+                               hasValidTimestamps(incoming());
+      allow delete: if isSignedIn() && isValidId(vaultKey) && resource.data.ownerUid == request.auth.uid;
+    }
+  }
+}

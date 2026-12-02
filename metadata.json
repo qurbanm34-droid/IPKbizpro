@@ -1,0 +1,6 @@
+{
+  "name": "IPKbizpro",
+  "description": "IPKbizpro — Offline-First multi-business POS billing, stock inventory, purchases, cash & bank, customer/supplier khata ledger, diary reminders, and multi-device cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
