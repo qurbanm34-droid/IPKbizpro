@@ -96,7 +96,7 @@ fun TrashScreen(
 ) {
     val context = LocalContext.current
     val trashEntries by viewModel.trashEntries.collectAsStateWithLifecycle()
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
 
     var selectedTypeFilter by remember { mutableStateOf<TrashItemType?>(null) }
     var searchQuery by remember { mutableStateOf("") }

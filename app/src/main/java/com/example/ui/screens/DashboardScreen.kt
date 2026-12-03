@@ -108,7 +108,7 @@ fun DashboardScreen(
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val erpConfig by viewModel.erpConfig.collectAsStateWithLifecycle()
     val currentRole by viewModel.currentRoleProfile.collectAsStateWithLifecycle()
     val products by viewModel.products.collectAsStateWithLifecycle()

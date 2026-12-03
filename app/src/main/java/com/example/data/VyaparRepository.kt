@@ -2270,6 +2270,26 @@ class VyaparRepository(
         deletedByDeviceModel = cloud.deletedByDeviceModel.ifBlank { if (cloud.isDeleted) local.deletedByDeviceModel else "" }
     )
 
+    suspend fun stampOwnBusinessesWithDeviceId(
+        ownDeviceId: String,
+        excludedSyncIds: Set<String> = emptySet()
+    ) = cloudUpsertMutex.withLock {
+        val cleanOwnId = ownDeviceId.trim()
+        if (cleanOwnId.isBlank()) return@withLock
+        val allBiz = dao.getAllBusinessesSync().filter { !it.isDeleted }
+        allBiz.forEach { biz ->
+            if (biz.createdByDeviceId.isBlank() && biz.syncId !in excludedSyncIds) {
+                dao.updateBusiness(
+                    biz.copy(
+                        createdByDeviceId = cleanOwnId,
+                        updatedAt = System.currentTimeMillis(),
+                        syncStatus = SyncStatus.PENDING
+                    )
+                )
+            }
+        }
+    }
+
     /**
      * Prevents secondary devices from keeping/pushing an orphaned auto-created default "IPKbizpro"
      * profile and starter seed rows when linking to Main Device's single shared workspace.
@@ -2313,7 +2333,8 @@ class VyaparRepository(
         cloud: BusinessProfile,
         currentDeviceId: String = "",
         isSecondaryDevice: Boolean = false,
-        isLocalPrimaryAdmin: Boolean = !isSecondaryDevice
+        isLocalPrimaryAdmin: Boolean = !isSecondaryDevice,
+        protectedOwnDeviceId: String = ""
     ) = cloudUpsertMutex.withLock {
         if (isTombstoned(cloud.syncId)) return@withLock
         // Case 3 Protection: Main Account NEVER displays or imports a 2nd device's own private business profiles
@@ -2323,8 +2344,13 @@ class VyaparRepository(
             return@withLock
         }
         val bySync = dao.getBusinessBySyncId(cloud.syncId)
-        val byName = bySync ?: dao.getBusinessByName(cloud.name)
-        val adoptedPlaceholder = if (byName == null && isSecondaryDevice) {
+        val byNameCandidate = if (bySync == null) dao.getBusinessByName(cloud.name) else null
+        val protectOwnSameName = protectedOwnDeviceId.isNotBlank() &&
+            byNameCandidate != null &&
+            byNameCandidate.createdByDeviceId.trim() == protectedOwnDeviceId.trim() &&
+            cloud.createdByDeviceId.trim() != protectedOwnDeviceId.trim()
+        val byName = bySync ?: byNameCandidate?.takeUnless { protectOwnSameName }
+        val adoptedPlaceholder = if (byName == null && isSecondaryDevice && protectedOwnDeviceId.isBlank()) {
             val candidates = dao.getAllBusinessesSync().filter {
                 !it.isDeleted && (
                     it.createdByDeviceId.isBlank() ||
@@ -2340,7 +2366,7 @@ class VyaparRepository(
             }
             // If this local row was merely an untouched default placeholder being replaced by Main Device's profile,
             // adopt Main Device's cloud business seamlessly with zero conflict.
-            val isUntouchedPlaceholder = isSecondaryDevice && local.createdByDeviceId.isBlank()
+            val isUntouchedPlaceholder = isSecondaryDevice && protectedOwnDeviceId.isBlank() && local.createdByDeviceId.isBlank()
             if (!isUntouchedPlaceholder && (
                     local.syncStatus == SyncStatus.CONFLICT ||
                     ((local.syncStatus == SyncStatus.PENDING || local.syncStatus == SyncStatus.FAILED) &&
@@ -3929,9 +3955,13 @@ class VyaparRepository(
         beforeCount
     }
 
-    suspend fun restoreFromBackup(content: BackupContent, clearExisting: Boolean = true) = cloudUpsertMutex.withLock {
+    suspend fun restoreFromBackup(
+        content: BackupContent,
+        clearExisting: Boolean = true,
+        protectedOwnDeviceId: String = ""
+    ) = cloudUpsertMutex.withLock {
         val sanitized = SeedDataSanitizer.filterBackupContent(content)
-        restoreFromBackupInternal(sanitized, clearExisting)
+        restoreFromBackupInternal(sanitized, clearExisting, protectedOwnDeviceId)
     }
 
     private class RestoreMappingContext(
@@ -3986,7 +4016,11 @@ class VyaparRepository(
         }
     }
 
-    private suspend fun restoreFromBackupInternal(content: BackupContent, clearExisting: Boolean) {
+    private suspend fun restoreFromBackupInternal(
+        content: BackupContent,
+        clearExisting: Boolean,
+        protectedOwnDeviceId: String = ""
+    ) {
         if (content.deletionTombstones.isNotEmpty()) {
             runAtomic {
                 content.deletionTombstones.forEach { applyRemoteTombstoneInternal(it) }
@@ -4045,7 +4079,7 @@ class VyaparRepository(
             prevCbtBySync = dao.getAllCashBankTransactionsSync().associateBy { it.syncId }
         )
 
-        restoreBusinessesAndClearStep(filteredContent, clearExisting, ctx)
+        restoreBusinessesAndClearStep(filteredContent, clearExisting, ctx, protectedOwnDeviceId)
         restoreCatalogPartiesAndAccountsStep(filteredContent, clearExisting, ctx)
         restoreSalesKhataExpensesDiaryStep(filteredContent, clearExisting, ctx)
         restorePurchasesReturnsMovementsCashTxStep(filteredContent, clearExisting, ctx)
@@ -4056,12 +4090,18 @@ class VyaparRepository(
     private suspend fun restoreBusinessesAndClearStep(
         content: BackupContent,
         clearExisting: Boolean,
-        ctx: RestoreMappingContext
+        ctx: RestoreMappingContext,
+        protectedOwnDeviceId: String = ""
     ) {
         val now = ctx.now
         if (content.exportScope == "SINGLE_BUSINESS" && content.businessProfile != null) {
             val incomingBiz = content.businessProfile
-            val existingBiz = dao.getBusinessBySyncId(incomingBiz.syncId) ?: dao.getBusinessByName(incomingBiz.name)
+            val byNameCand = dao.getBusinessByName(incomingBiz.name)?.takeUnless { cand ->
+                protectedOwnDeviceId.isNotBlank() &&
+                    cand.createdByDeviceId.trim() == protectedOwnDeviceId.trim() &&
+                    incomingBiz.createdByDeviceId.trim() != protectedOwnDeviceId.trim()
+            }
+            val existingBiz = dao.getBusinessBySyncId(incomingBiz.syncId) ?: byNameCand
             val targetBizId = if (existingBiz != null) {
                 val canonicalSync = existingBiz.syncId.ifBlank { incomingBiz.syncId }
                 val keepExistingState = !clearExisting && SyncConflictResolutionPolicy.shouldPreserveLocalRecord(
@@ -4147,7 +4187,12 @@ class VyaparRepository(
                 ctx.bizSyncByNewId[def.id] = def.syncId
             } else {
                 for (incomingBiz in incomingBusinesses) {
-                    val existing = dao.getBusinessBySyncId(incomingBiz.syncId) ?: dao.getBusinessByName(incomingBiz.name)
+                    val byNameCand = dao.getBusinessByName(incomingBiz.name)?.takeUnless { cand ->
+                        protectedOwnDeviceId.isNotBlank() &&
+                            cand.createdByDeviceId.trim() == protectedOwnDeviceId.trim() &&
+                            incomingBiz.createdByDeviceId.trim() != protectedOwnDeviceId.trim()
+                    }
+                    val existing = dao.getBusinessBySyncId(incomingBiz.syncId) ?: byNameCand
                     val prev = ctx.prevBizBySync[incomingBiz.syncId]
                     val keepSynced = prev != null && prev.syncStatus == SyncStatus.SYNCED &&
                         prev.updatedAt == incomingBiz.updatedAt && prev.revision == incomingBiz.revision && prev.isDeleted == incomingBiz.isDeleted

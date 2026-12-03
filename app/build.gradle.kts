@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.vyaparpos.mzkpwt"
     minSdk = 24
     targetSdk = 36
-    versionCode = 19
-    versionName = "1.6.3"
+    versionCode = 21
+    versionName = "1.6.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

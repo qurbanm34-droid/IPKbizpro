@@ -236,26 +236,130 @@ object DeviceRegistrationManager {
     private const val KEY_LINKED_BUSINESS_SYNC_IDS = "linked_business_sync_ids"
     private const val KEY_CAN_PERMANENT_DELETE = "can_permanent_delete"
     private const val KEY_PENDING_CLOUD_VERIFICATION = "pending_cloud_verification"
+    private const val KEY_OWN_PHONE = "own_registered_phone"
+    private const val KEY_OWN_OWNER_NAME = "own_registered_owner_name"
+    private const val KEY_LINKED_BUSINESS_WORKSPACE_MAP = "linked_business_workspace_map_json"
+    private const val KEY_LINKED_BUSINESS_OWNER_MAP = "linked_business_owner_map_json"
+    private const val KEY_LINKED_DEVICES_WS_PREFIX = "linked_devices_ws_"
 
     fun canDeviceManageBusiness(
         business: com.example.data.entity.BusinessProfile?,
         auth: DeviceAuthInfo
     ): Boolean {
         if (!auth.isRegistered) return false
-        if (business == null) return auth.isPrimaryAdmin
+        if (business == null) return auth.isPrimaryAdmin || auth.hasOwnMainAccount
+        val syncId = business.syncId.trim()
+        if (syncId.isNotBlank() && syncId in auth.linkedBusinessSyncIds) {
+            return false
+        }
         val creatorDevId = business.createdByDeviceId.trim()
         val ownDevId = auth.ownDeviceId.trim()
         if (ownDevId.isNotBlank() && creatorDevId == ownDevId) {
             return true
         }
-        if (auth.isPrimaryAdmin) {
-            val isLinkedExternal = business.syncId.isNotBlank() && business.syncId in auth.linkedBusinessSyncIds
-            val isCounterOwned = creatorDevId.startsWith("dev_counter") && creatorDevId != auth.deviceId
-            return !isLinkedExternal && !isCounterOwned
+        if (auth.hasOwnMainAccount && creatorDevId.isBlank()) {
+            return true
         }
-        return creatorDevId.isNotBlank() &&
-            creatorDevId == auth.deviceId.trim() &&
-            business.syncId !in auth.linkedBusinessSyncIds
+        if (auth.isPrimaryAdmin) {
+            val isCounterOwned = creatorDevId.startsWith("dev_counter") && creatorDevId != auth.deviceId.trim()
+            return !isCounterOwned
+        }
+        return creatorDevId.isNotBlank() && creatorDevId == auth.deviceId.trim()
+    }
+
+    fun isBusinessLinkedFromAnotherDevice(
+        business: com.example.data.entity.BusinessProfile?,
+        auth: DeviceAuthInfo
+    ): Boolean {
+        if (!auth.isRegistered || business == null) return false
+        if (canDeviceManageBusiness(business, auth)) return false
+        if (business.syncId.isNotBlank() && business.syncId in auth.linkedBusinessSyncIds) return true
+        return !auth.isPrimaryAdmin
+    }
+
+    fun shouldBlockAsTrueSelfPairing(
+        currentAuth: DeviceAuthInfo,
+        targetWorkspaceId: String = "",
+        targetAdminDeviceId: String = "",
+        targetPhoneNumber: String = "",
+        ownActivePhoneFallback: String = ""
+    ): Boolean {
+        val ownDev = currentAuth.ownDeviceId.trim()
+        val curDev = currentAuth.deviceId.trim()
+        val targetDev = targetAdminDeviceId.trim()
+        if (targetDev.isNotBlank() && (targetDev == curDev || (ownDev.isNotBlank() && targetDev == ownDev))) {
+            return true
+        }
+        val targetWs = targetWorkspaceId.trim()
+        if (targetWs.isNotBlank()) {
+            val ownWs = currentAuth.ownWorkspaceId.trim()
+            if (ownWs.isNotBlank() && targetWs == ownWs) {
+                return true
+            }
+            if (currentAuth.isPrimaryAdmin && ownWs.isBlank() && targetWs == currentAuth.workspaceId.trim()) {
+                return true
+            }
+        }
+        val normTargetPhone = targetPhoneNumber.filter { it.isDigit() }.takeLast(10)
+        if (normTargetPhone.length >= 7 && (currentAuth.isPrimaryAdmin || currentAuth.hasOwnMainAccount)) {
+            val ownPhone = (ownActivePhoneFallback.ifBlank { currentAuth.phoneNumber }).filter { it.isDigit() }.takeLast(10)
+            if (ownPhone.length >= 7 && normTargetPhone == ownPhone) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun effectiveAuthForBusiness(
+        business: com.example.data.entity.BusinessProfile?,
+        auth: DeviceAuthInfo,
+        context: Context? = null
+    ): DeviceAuthInfo {
+        if (!auth.isRegistered) return auth
+        val canManage = canDeviceManageBusiness(business, auth)
+        if (canManage) {
+            if (auth.isPrimaryAdmin) {
+                return if (auth.ownWorkspaceId.isBlank() && auth.workspaceId.isNotBlank()) {
+                    auth.copy(ownWorkspaceId = auth.workspaceId)
+                } else {
+                    auth
+                }
+            }
+            val prefs = context?.let { getPrefs(it) }
+            val ownPhone = (prefs?.getString(KEY_OWN_PHONE, "") ?: "")
+                .ifBlank { business?.phone.orEmpty() }
+                .ifBlank { auth.phoneNumber }
+            val ownOwner = (prefs?.getString(KEY_OWN_OWNER_NAME, "") ?: "")
+                .ifBlank { business?.ownerName.orEmpty() }
+                .ifBlank { auth.userName }
+                .ifBlank { "Main Admin" }
+            val ownDevId = auth.ownDeviceId.ifBlank { auth.deviceId }
+            val ownWsId = auth.ownWorkspaceId
+            return auth.copy(
+                phoneNumber = ownPhone,
+                ownerName = ownOwner,
+                businessName = business?.name?.ifBlank { auth.businessName } ?: auth.businessName,
+                deviceRole = DeviceAuthInfo.ROLE_PRIMARY,
+                permissionMode = DeviceAuthInfo.PERMISSION_ADMIN,
+                workspaceId = ownWsId,
+                deviceId = ownDevId,
+                deviceName = "Main Phone (Admin)",
+                originalAdminGmail = auth.registeredGmail.ifBlank { auth.originalAdminGmail },
+                userName = ownOwner,
+                canRestoreDeleted = true,
+                canPermanentDelete = true,
+                pendingCloudVerification = false
+            )
+        }
+        val bSync = business?.syncId?.trim().orEmpty()
+        val mappedWs = if (context != null && bSync.isNotBlank()) getLinkedWorkspaceForBusiness(context, bSync) else ""
+        val mappedOwner = if (context != null && bSync.isNotBlank()) getLinkedOwnerForBusiness(context, bSync) else ""
+        return auth.copy(
+            deviceRole = DeviceAuthInfo.ROLE_SECONDARY,
+            workspaceId = mappedWs.ifBlank { auth.workspaceId },
+            ownerName = mappedOwner.ifBlank { auth.ownerName },
+            businessName = business?.name?.ifBlank { auth.businessName } ?: auth.businessName
+        )
     }
 
     private fun getPrefs(context: Context): SharedPreferences {
@@ -369,6 +473,77 @@ object DeviceRegistrationManager {
             editor.putString(KEY_OWN_WORKSPACE_ID, workspaceId)
         }
         editor.apply()
+    }
+
+    fun setOwnWorkspaceId(context: Context, ownWorkspaceId: String) {
+        val clean = ownWorkspaceId.trim()
+        if (clean.isBlank()) return
+        val prefs = getPrefs(context)
+        val role = prefs.getString(KEY_DEVICE_ROLE, DeviceAuthInfo.ROLE_PRIMARY) ?: DeviceAuthInfo.ROLE_PRIMARY
+        val editor = prefs.edit()
+            .putString(KEY_OWN_WORKSPACE_ID, clean)
+            .putBoolean(KEY_HAS_OWN_MAIN_ACCOUNT, true)
+        if (role == DeviceAuthInfo.ROLE_PRIMARY || (prefs.getString(KEY_WORKSPACE_ID, "") ?: "").isBlank()) {
+            editor.putString(KEY_WORKSPACE_ID, clean)
+        }
+        editor.apply()
+    }
+
+    fun recordLinkedBusinessWorkspace(
+        context: Context,
+        businessSyncId: String,
+        workspaceId: String,
+        ownerName: String = ""
+    ) {
+        val cleanSync = businessSyncId.trim()
+        val cleanWs = workspaceId.trim()
+        if (cleanSync.isBlank()) return
+        val prefs = getPrefs(context)
+        val set = (prefs.getStringSet(KEY_LINKED_BUSINESS_SYNC_IDS, emptySet()) ?: emptySet()).toMutableSet()
+        set.add(cleanSync)
+        val editor = prefs.edit().putStringSet(KEY_LINKED_BUSINESS_SYNC_IDS, set)
+        if (cleanWs.isNotBlank()) {
+            val wsJson = try {
+                JSONObject(prefs.getString(KEY_LINKED_BUSINESS_WORKSPACE_MAP, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            wsJson.put(cleanSync, cleanWs)
+            editor.putString(KEY_LINKED_BUSINESS_WORKSPACE_MAP, wsJson.toString())
+        }
+        val cleanOwner = ownerName.trim()
+        if (cleanOwner.isNotBlank()) {
+            val ownerJson = try {
+                JSONObject(prefs.getString(KEY_LINKED_BUSINESS_OWNER_MAP, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            ownerJson.put(cleanSync, cleanOwner)
+            editor.putString(KEY_LINKED_BUSINESS_OWNER_MAP, ownerJson.toString())
+        }
+        editor.apply()
+    }
+
+    fun getLinkedWorkspaceForBusiness(context: Context, businessSyncId: String): String {
+        val cleanSync = businessSyncId.trim()
+        if (cleanSync.isBlank()) return ""
+        return try {
+            val json = JSONObject(getPrefs(context).getString(KEY_LINKED_BUSINESS_WORKSPACE_MAP, "{}") ?: "{}")
+            json.optString(cleanSync, "").trim()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun getLinkedOwnerForBusiness(context: Context, businessSyncId: String): String {
+        val cleanSync = businessSyncId.trim()
+        if (cleanSync.isBlank()) return ""
+        return try {
+            val json = JSONObject(getPrefs(context).getString(KEY_LINKED_BUSINESS_OWNER_MAP, "{}") ?: "{}")
+            json.optString(cleanSync, "").trim()
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     fun updateCurrentDevicePermission(context: Context, permissionMode: String) {
@@ -496,7 +671,9 @@ object DeviceRegistrationManager {
         val editor = prefs.edit()
             .putBoolean(KEY_IS_REGISTERED, true)
             .putString(KEY_PHONE, phone.trim())
+            .putString(KEY_OWN_PHONE, phone.trim())
             .putString(KEY_OWNER_NAME, ownerName.trim())
+            .putString(KEY_OWN_OWNER_NAME, ownerName.trim().ifBlank { "Main Admin" })
             .putString(KEY_USER_NAME, ownerName.trim().ifBlank { "Main Admin" })
             .putString(KEY_BIZ_NAME, businessName.trim())
             .putString(KEY_DEVICE_ROLE, DeviceAuthInfo.ROLE_PRIMARY)
@@ -569,7 +746,9 @@ object DeviceRegistrationManager {
         val editor = prefs.edit()
             .putBoolean(KEY_IS_REGISTERED, true)
             .putString(KEY_PHONE, phone.trim())
+            .putString(KEY_OWN_PHONE, phone.trim())
             .putString(KEY_OWNER_NAME, finalOwner)
+            .putString(KEY_OWN_OWNER_NAME, finalOwner)
             .putString(KEY_USER_NAME, finalOwner)
             .putString(KEY_BIZ_NAME, finalBiz)
             .putString(KEY_DEVICE_ROLE, DeviceAuthInfo.ROLE_PRIMARY)
@@ -638,6 +817,12 @@ object DeviceRegistrationManager {
         val preservedOwnWsId = (prefs.getString(KEY_OWN_WORKSPACE_ID, "") ?: "").ifBlank {
             if (wasOwnPrimary) (prefs.getString(KEY_WORKSPACE_ID, "") ?: "") else ""
         }
+        val preservedOwnPhone = (prefs.getString(KEY_OWN_PHONE, "") ?: "").ifBlank {
+            if (wasOwnPrimary) (prefs.getString(KEY_PHONE, "") ?: "") else ""
+        }
+        val preservedOwnOwnerName = (prefs.getString(KEY_OWN_OWNER_NAME, "") ?: "").ifBlank {
+            if (wasOwnPrimary) (prefs.getString(KEY_OWNER_NAME, "") ?: "") else ""
+        }
         // Prevent self-overwriting the device's own Main Admin workspace into a secondary device
         if (wasOwnPrimary && workspaceId.isNotBlank() && workspaceId == preservedOwnWsId) {
             return getAuthInfo(context)
@@ -676,6 +861,8 @@ object DeviceRegistrationManager {
             .putBoolean(KEY_HAS_OWN_MAIN_ACCOUNT, wasOwnPrimary)
             .putString(KEY_OWN_DEVICE_ID, preservedOwnDevId)
             .putString(KEY_OWN_WORKSPACE_ID, preservedOwnWsId)
+            .putString(KEY_OWN_PHONE, preservedOwnPhone)
+            .putString(KEY_OWN_OWNER_NAME, preservedOwnOwnerName)
             .putStringSet(KEY_LINKED_BUSINESS_SYNC_IDS, updatedLinkedIds)
             // Keep Main Admin Gmail hidden from secondary device preferences
             .remove(KEY_ORIGINAL_ADMIN_GMAIL)
@@ -683,6 +870,15 @@ object DeviceRegistrationManager {
             editor.putString(KEY_REGISTERED_GMAIL, finalGmail)
         }
         editor.apply()
+
+        if (linkedBusinessSyncId.isNotBlank() && workspaceId.isNotBlank()) {
+            recordLinkedBusinessWorkspace(
+                context = context,
+                businessSyncId = linkedBusinessSyncId,
+                workspaceId = workspaceId,
+                ownerName = ownerName
+            )
+        }
 
         return getAuthInfo(context)
     }
@@ -699,8 +895,25 @@ object DeviceRegistrationManager {
     fun getLinkedDevices(context: Context): List<LinkedDeviceInfo> {
         val prefs = getPrefs(context)
         val json = prefs.getString(KEY_LINKED_DEVICES, null) ?: return emptyList()
+        return parseLinkedDevicesJson(json, prefs)
+    }
+
+    fun getLinkedDevicesForWorkspace(context: Context, workspaceId: String): List<LinkedDeviceInfo> {
+        val cleanWs = workspaceId.trim()
+        if (cleanWs.isBlank()) return getLinkedDevices(context)
+        val prefs = getPrefs(context)
+        val wsJson = prefs.getString("$KEY_LINKED_DEVICES_WS_PREFIX$cleanWs", null)
+        if (!wsJson.isNullOrBlank()) {
+            return parseLinkedDevicesJson(wsJson, prefs)
+        }
+        val activeGlobalWs = prefs.getString(KEY_WORKSPACE_ID, "") ?: ""
+        return if (activeGlobalWs == cleanWs) getLinkedDevices(context) else emptyList()
+    }
+
+    private fun parseLinkedDevicesJson(json: String, prefs: SharedPreferences): List<LinkedDeviceInfo> {
         val list = mutableListOf<LinkedDeviceInfo>()
         val currentDeviceId = prefs.getString(KEY_DEVICE_ID, "") ?: ""
+        val ownDeviceId = prefs.getString(KEY_OWN_DEVICE_ID, "") ?: ""
 
         try {
             val arr = JSONArray(json)
@@ -715,7 +928,7 @@ object DeviceRegistrationManager {
                         phoneNumber = obj.optString("phoneNumber", ""),
                         linkedAt = obj.optLong("linkedAt", System.currentTimeMillis()),
                         lastActive = obj.optLong("lastActive", System.currentTimeMillis()),
-                        isCurrentDevice = (devId == currentDeviceId),
+                        isCurrentDevice = (devId == currentDeviceId || (ownDeviceId.isNotBlank() && devId == ownDeviceId)),
                         model = obj.optString("model", "Android Mobile"),
                         permissionMode = obj.optString("permissionMode", DeviceAuthInfo.PERMISSION_READ_WRITE),
                         ownerUid = obj.optString("ownerUid", ""),
@@ -732,7 +945,7 @@ object DeviceRegistrationManager {
         return list.distinctBy { it.deviceId }
     }
 
-    fun saveLinkedDevices(context: Context, list: List<LinkedDeviceInfo>) {
+    private fun serializeLinkedDevices(list: List<LinkedDeviceInfo>): String {
         val deduplicated = list
             .sortedByDescending { it.lastActive }
             .distinctBy { it.deviceId }
@@ -756,18 +969,51 @@ object DeviceRegistrationManager {
             }
             arr.put(obj)
         }
-        getPrefs(context).edit().putString(KEY_LINKED_DEVICES, arr.toString()).apply()
+        return arr.toString()
     }
 
-    fun addLinkedDevice(context: Context, device: LinkedDeviceInfo) {
-        val current = getLinkedDevices(context).toMutableList()
+    fun saveLinkedDevices(context: Context, list: List<LinkedDeviceInfo>) {
+        val encoded = serializeLinkedDevices(list)
+        val prefs = getPrefs(context)
+        val editor = prefs.edit().putString(KEY_LINKED_DEVICES, encoded)
+        val globalWs = (prefs.getString(KEY_WORKSPACE_ID, "") ?: "").trim()
+        if (globalWs.isNotBlank()) {
+            editor.putString("$KEY_LINKED_DEVICES_WS_PREFIX$globalWs", encoded)
+        }
+        editor.apply()
+    }
+
+    fun saveLinkedDevicesForWorkspace(context: Context, workspaceId: String, list: List<LinkedDeviceInfo>) {
+        val cleanWs = workspaceId.trim()
+        val encoded = serializeLinkedDevices(list)
+        val prefs = getPrefs(context)
+        val editor = prefs.edit()
+        if (cleanWs.isNotBlank()) {
+            editor.putString("$KEY_LINKED_DEVICES_WS_PREFIX$cleanWs", encoded)
+        }
+        val activeGlobalWs = (prefs.getString(KEY_WORKSPACE_ID, "") ?: "").trim()
+        if (cleanWs.isBlank() || activeGlobalWs == cleanWs) {
+            editor.putString(KEY_LINKED_DEVICES, encoded)
+        }
+        editor.apply()
+    }
+
+    fun addLinkedDevice(context: Context, device: LinkedDeviceInfo, workspaceId: String = "") {
+        val cleanWs = workspaceId.trim()
+        val current = (if (cleanWs.isNotBlank()) getLinkedDevicesForWorkspace(context, cleanWs) else getLinkedDevices(context)).toMutableList()
         current.removeAll { it.deviceId == device.deviceId }
         current.add(device)
-        saveLinkedDevices(context, current)
+        if (cleanWs.isNotBlank()) {
+            saveLinkedDevicesForWorkspace(context, cleanWs, current)
+        } else {
+            saveLinkedDevices(context, current)
+        }
     }
 
-    fun updateLinkedDevicePermission(context: Context, deviceId: String, permissionMode: String) {
-        val current = getLinkedDevices(context).map {
+    fun updateLinkedDevicePermission(context: Context, deviceId: String, permissionMode: String, workspaceId: String = "") {
+        val cleanWs = workspaceId.trim()
+        val source = if (cleanWs.isNotBlank()) getLinkedDevicesForWorkspace(context, cleanWs) else getLinkedDevices(context)
+        val current = source.map {
             if (it.deviceId == deviceId) {
                 val isRo = permissionMode == DeviceAuthInfo.PERMISSION_READ_ONLY
                 val keepRestore = if (isRo) false else it.canRestoreDeleted
@@ -779,27 +1025,48 @@ object DeviceRegistrationManager {
                 )
             } else it
         }
-        saveLinkedDevices(context, current)
+        if (cleanWs.isNotBlank()) {
+            saveLinkedDevicesForWorkspace(context, cleanWs, current)
+        } else {
+            saveLinkedDevices(context, current)
+        }
     }
 
-    fun updateLinkedDeviceRestorePermission(context: Context, deviceId: String, allowed: Boolean) {
-        val current = getLinkedDevices(context).map {
+    fun updateLinkedDeviceRestorePermission(context: Context, deviceId: String, allowed: Boolean, workspaceId: String = "") {
+        val cleanWs = workspaceId.trim()
+        val source = if (cleanWs.isNotBlank()) getLinkedDevicesForWorkspace(context, cleanWs) else getLinkedDevices(context)
+        val current = source.map {
             if (it.deviceId == deviceId) it.copy(canRestoreDeleted = allowed) else it
         }
-        saveLinkedDevices(context, current)
+        if (cleanWs.isNotBlank()) {
+            saveLinkedDevicesForWorkspace(context, cleanWs, current)
+        } else {
+            saveLinkedDevices(context, current)
+        }
     }
 
-    fun updateLinkedDevicePermanentDeletePermission(context: Context, deviceId: String, allowed: Boolean) {
-        val current = getLinkedDevices(context).map {
+    fun updateLinkedDevicePermanentDeletePermission(context: Context, deviceId: String, allowed: Boolean, workspaceId: String = "") {
+        val cleanWs = workspaceId.trim()
+        val source = if (cleanWs.isNotBlank()) getLinkedDevicesForWorkspace(context, cleanWs) else getLinkedDevices(context)
+        val current = source.map {
             if (it.deviceId == deviceId) it.copy(canPermanentDelete = allowed) else it
         }
-        saveLinkedDevices(context, current)
+        if (cleanWs.isNotBlank()) {
+            saveLinkedDevicesForWorkspace(context, cleanWs, current)
+        } else {
+            saveLinkedDevices(context, current)
+        }
     }
 
-    fun removeLinkedDevice(context: Context, deviceId: String) {
-        val current = getLinkedDevices(context).toMutableList()
+    fun removeLinkedDevice(context: Context, deviceId: String, workspaceId: String = "") {
+        val cleanWs = workspaceId.trim()
+        val current = (if (cleanWs.isNotBlank()) getLinkedDevicesForWorkspace(context, cleanWs) else getLinkedDevices(context)).toMutableList()
         current.removeAll { it.deviceId == deviceId }
-        saveLinkedDevices(context, current)
+        if (cleanWs.isNotBlank()) {
+            saveLinkedDevicesForWorkspace(context, cleanWs, current)
+        } else {
+            saveLinkedDevices(context, current)
+        }
     }
 
     fun cleanupDuplicateSelfDevices(context: Context): List<LinkedDeviceInfo> {

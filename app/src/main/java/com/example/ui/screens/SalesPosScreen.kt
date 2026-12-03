@@ -113,7 +113,7 @@ fun SalesPosScreen(
 ) {
     var selectedScreenTab by remember { mutableIntStateOf(0) } // 0 = POS Counter, 1 = Sales History / Returns
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val products by viewModel.products.collectAsStateWithLifecycle()
     val cartItems by viewModel.cartItems.collectAsStateWithLifecycle()
     val selectedCustomer by viewModel.selectedCustomerForSale.collectAsStateWithLifecycle()

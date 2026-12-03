@@ -161,7 +161,7 @@ fun KhataScreen(
     val defaultAddType = if (partyTabIndex == 1) CustomerParty.PARTY_TYPE_SUPPLIER else CustomerParty.PARTY_TYPE_CUSTOMER
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val allParties by viewModel.allParties.collectAsStateWithLifecycle()
     val allKhataTxs by viewModel.allKhataTransactions.collectAsStateWithLifecycle()
     val cashBankAccounts by viewModel.allCashBankAccounts.collectAsStateWithLifecycle()

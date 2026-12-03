@@ -578,6 +578,7 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
     val activeBusiness by viewModel.activeBusiness.collectAsStateWithLifecycle()
     val allBusinesses by viewModel.allBusinesses.collectAsStateWithLifecycle()
     val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val effectiveAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val pendingPairingRequest by viewModel.pendingPairingRequest.collectAsStateWithLifecycle()
     val incomingCloudRequests by viewModel.incomingCloudRequests.collectAsStateWithLifecycle()
     val approvedOtpToDisplay by viewModel.approvedOtpToDisplay.collectAsStateWithLifecycle()
@@ -795,8 +796,8 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
                                 }
                                 FacebookStyleProfilePill(
                                     storeName = activeBusiness.name,
-                                    deviceRoleSubtitle = if (deviceAuth.isPrimaryAdmin) "👑 Main Admin" else if (deviceAuth.isReadOnly) "👁 Read-Only" else "📱 Counter",
-                                    deviceAuth = deviceAuth,
+                                    deviceRoleSubtitle = if (effectiveAuth.isPrimaryAdmin) "👑 Main Admin" else if (effectiveAuth.isReadOnly) "👁 Read-Only" else "📱 Counter",
+                                    deviceAuth = effectiveAuth,
                                     showSwitchDropdown = switchableCount > 0,
                                     onClick = { showBusinessSwitcher = true },
                                     testTag = "top_bar_business_switcher_rail"
@@ -834,7 +835,7 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
                             failedCount = failedSyncCount,
                             conflictCount = unresolvedConflicts.size,
                             syncError = cloudSyncError,
-                            isReadOnly = deviceAuth.isReadOnly,
+                            isReadOnly = effectiveAuth.isReadOnly,
                             autoSyncCountdownSec = autoSyncCountdownSec,
                             isDriveSyncing = isDriveSyncing,
                             isSignedIn = firebaseUser != null,
@@ -878,8 +879,8 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
                             }
                             FacebookStyleProfilePill(
                                 storeName = activeBusiness.name,
-                                deviceRoleSubtitle = if (deviceAuth.isPrimaryAdmin) "👑 Admin" else if (deviceAuth.isReadOnly) "👁 Read-Only" else "📱 Counter",
-                                deviceAuth = deviceAuth,
+                                deviceRoleSubtitle = if (effectiveAuth.isPrimaryAdmin) "👑 Admin" else if (effectiveAuth.isReadOnly) "👁 Read-Only" else "📱 Counter",
+                                deviceAuth = effectiveAuth,
                                 showSwitchDropdown = switchableCount > 0,
                                 onClick = { showBusinessSwitcher = true },
                                 testTag = "top_bar_business_switcher_mobile"
@@ -991,7 +992,7 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
                         failedCount = failedSyncCount,
                         conflictCount = unresolvedConflicts.size,
                         syncError = cloudSyncError,
-                        isReadOnly = deviceAuth.isReadOnly,
+                        isReadOnly = effectiveAuth.isReadOnly,
                         autoSyncCountdownSec = autoSyncCountdownSec,
                         isDriveSyncing = isDriveSyncing,
                         isSignedIn = firebaseUser != null,
@@ -1130,7 +1131,12 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
 
     // Remote Cloud Pairing Approval Dialog (When Admin receives live Firestore request from 2nd mobile)
     val cloudReq = incomingCloudRequests.firstOrNull()
-    if (cloudReq != null && deviceAuth.isPrimaryAdmin) {
+    if (cloudReq != null && (deviceAuth.isPrimaryAdmin || deviceAuth.hasOwnMainAccount)) {
+        val ownTargetBiz = remember(allBusinesses, deviceAuth, activeBusiness) {
+            allBusinesses.firstOrNull {
+                !it.isDeleted && com.example.data.DeviceRegistrationManager.canDeviceManageBusiness(it, deviceAuth)
+            } ?: activeBusiness
+        }
         var chosenPerm by remember(cloudReq.requestId) { mutableStateOf(DeviceAuthInfo.PERMISSION_READ_WRITE) }
         AlertDialog(
             onDismissRequest = { /* Require explicit Admin decision */ },
@@ -1144,7 +1150,7 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "ایک نئی ڈیوائس نے آپ کے کاروبار '${activeBusiness.name}' سے انٹرنیٹ کے ذریعے لنک ہونے کی اجازت مانگی ہے:",
+                        text = "ایک نئی ڈیوائس نے آپ کے کاروبار '${ownTargetBiz.name}' سے انٹرنیٹ کے ذریعے لنک ہونے کی اجازت مانگی ہے:",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Card(

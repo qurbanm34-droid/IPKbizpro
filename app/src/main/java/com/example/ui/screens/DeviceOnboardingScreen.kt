@@ -112,6 +112,7 @@ import com.example.ui.theme.adaptiveSuccessContainer
 import com.example.ui.theme.adaptiveSuccessText
 import com.example.ui.theme.adaptiveWarningContainer
 import com.example.ui.theme.adaptiveWarningText
+import com.example.util.CloudConsoleNavigator
 import com.example.util.GoogleAuthErrorKind
 import com.example.util.OfflineSmsPairingCodec
 import com.example.util.QrCodeGenerator
@@ -358,6 +359,36 @@ fun DeviceOnboardingScreen(
                             modifier = Modifier.testTag("onboarding_clear_auth_diagnostic_button")
                         ) {
                             Text("Clear Error", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = adaptiveDangerText())
+                        }
+                    }
+                    if (diag.kind == GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                                modifier = Modifier.weight(1.3f).testTag("onboarding_open_oauth_consent_button"),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text("Open OAuth Consent (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    CloudConsoleNavigator.copyText(
+                                        context,
+                                        CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                        "SHA-1 & Console Info"
+                                    )
+                                },
+                                modifier = Modifier.weight(0.7f).testTag("onboarding_copy_sha1_button"),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                            ) {
+                                Text("Copy SHA-1", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -1081,6 +1112,36 @@ fun DeviceOnboardingScreen(
                                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                                 ) {
                                     Text("Clear Error", fontSize = 11.sp, color = adaptiveDangerText(), fontWeight = FontWeight.Bold)
+                                }
+                                if (diag.kind == GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                                            modifier = Modifier.weight(1.3f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("Open OAuth Consent (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                CloudConsoleNavigator.copyText(
+                                                    context,
+                                                    CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                                    "SHA-1 & Console Info"
+                                                )
+                                            },
+                                            modifier = Modifier.weight(0.7f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("Copy SHA-1", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
                                 }
                             }
                         }

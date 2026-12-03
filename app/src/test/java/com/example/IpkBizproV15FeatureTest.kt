@@ -224,4 +224,106 @@ class IpkBizproV15FeatureTest {
         assertTrue(large.searchBarHeightDp > compact.searchBarHeightDp)
         assertTrue(large.searchBarTextSp > compact.searchBarTextSp)
     }
+
+    @Test
+    fun dualProfileMultiMainIsolatesPermissionsAndBlocksOnlyTrueSelfPairing() {
+        val shopB = BusinessProfile(
+            id = 10L,
+            syncId = "biz_shop_b",
+            name = "Device B Own Mart",
+            ownerName = "Bilal",
+            phone = "03001112222",
+            createdByDeviceId = "dev_primary_b"
+        )
+        val shopA = BusinessProfile(
+            id = 11L,
+            syncId = "biz_shop_a",
+            name = "Device A Main Hub",
+            ownerName = "Ahmed",
+            phone = "03009998888",
+            createdByDeviceId = "dev_primary_a"
+        )
+        val allBusinesses = listOf(shopB, shopA)
+
+        // Device B originally had its own Main Admin account on Shop B, then linked Shop A as Read-Only
+        val dualRawAuth = DeviceAuthInfo(
+            isRegistered = true,
+            phoneNumber = "03009998888",
+            ownerName = "Ahmed",
+            businessName = "Device A Main Hub",
+            deviceRole = DeviceAuthInfo.ROLE_SECONDARY,
+            permissionMode = DeviceAuthInfo.PERMISSION_READ_ONLY,
+            workspaceId = "ws_a",
+            deviceId = "dev_primary_b",
+            hasOwnMainAccount = true,
+            ownDeviceId = "dev_primary_b",
+            ownWorkspaceId = "ws_b",
+            linkedBusinessSyncIds = setOf("biz_shop_a"),
+            canRestoreDeleted = false,
+            canPermanentDelete = false
+        )
+
+        // 1. Linking Device B to Device A is ALLOWED (different workspace/device/phone)
+        assertFalse(
+            DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = dualRawAuth,
+                targetWorkspaceId = "ws_a",
+                targetAdminDeviceId = "dev_primary_a",
+                targetPhoneNumber = "03009998888",
+                ownActivePhoneFallback = "03001112222"
+            )
+        )
+        // True self-pairing is strictly BLOCKED (own workspace, own deviceId, or own phone)
+        assertTrue(
+            DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = dualRawAuth,
+                targetWorkspaceId = "ws_b",
+                targetAdminDeviceId = "dev_primary_c",
+                targetPhoneNumber = "03005556666",
+                ownActivePhoneFallback = "03001112222"
+            )
+        )
+        assertTrue(
+            DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = dualRawAuth,
+                targetWorkspaceId = "ws_c",
+                targetAdminDeviceId = "dev_primary_b",
+                targetPhoneNumber = "03005556666",
+                ownActivePhoneFallback = "03001112222"
+            )
+        )
+        assertTrue(
+            DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = dualRawAuth,
+                targetWorkspaceId = "ws_c",
+                targetAdminDeviceId = "dev_primary_c",
+                targetPhoneNumber = "0300 111 2222",
+                ownActivePhoneFallback = "03001112222"
+            )
+        )
+
+        // 2. Effective Auth on Shop B keeps Device B as full Main Admin (even though Shop A is Read-Only)
+        val effOnOwnShopB = DeviceRegistrationManager.effectiveAuthForBusiness(shopB, dualRawAuth)
+        assertTrue(effOnOwnShopB.isPrimaryAdmin)
+        assertTrue(effOnOwnShopB.canWriteData)
+        assertTrue(effOnOwnShopB.canPermanentDeleteItems)
+        assertEquals("ws_b", effOnOwnShopB.workspaceId)
+        assertTrue(effOnOwnShopB.shouldExposeAdminDetails())
+
+        // Effective Auth on Shop A enforces Shop A's Read-Only restriction & hides Admin details
+        val effOnLinkedShopA = DeviceRegistrationManager.effectiveAuthForBusiness(shopA, dualRawAuth)
+        assertFalse(effOnLinkedShopA.isPrimaryAdmin)
+        assertTrue(effOnLinkedShopA.isReadOnly)
+        assertFalse(effOnLinkedShopA.canWriteData)
+        assertFalse(effOnLinkedShopA.canPermanentDeleteItems)
+        assertEquals("ws_a", effOnLinkedShopA.workspaceId)
+        assertFalse(effOnLinkedShopA.shouldExposeAdminDetails())
+
+        // 3. Switcher displays BOTH profiles regardless of whether raw or effective auth is passed
+        val switchableFromRaw = switchableBusinessesForDevice(allBusinesses, dualRawAuth).map { it.syncId }.toSet()
+        val switchableFromOwnEff = switchableBusinessesForDevice(allBusinesses, effOnOwnShopB).map { it.syncId }.toSet()
+        assertEquals(setOf("biz_shop_b", "biz_shop_a"), switchableFromRaw)
+        assertEquals(setOf("biz_shop_b", "biz_shop_a"), switchableFromOwnEff)
+    }
 }
+

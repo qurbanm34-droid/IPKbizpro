@@ -118,6 +118,7 @@ import com.example.ui.theme.adaptiveSuccessContainer
 import com.example.ui.theme.adaptiveSuccessText
 import com.example.ui.theme.adaptiveWarningContainer
 import com.example.ui.theme.adaptiveWarningText
+import com.example.util.CloudConsoleNavigator
 import com.example.util.GoogleAuthErrorKind
 import com.example.util.InviteExpiryHelper
 import com.example.util.OfflineSmsPairingCodec
@@ -149,7 +150,8 @@ fun MultiDevicesScreen(
     val clipboard = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
 
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val rawDeviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val linkedDevices by viewModel.linkedDevices.collectAsStateWithLifecycle()
     val activeBusiness by viewModel.activeBusiness.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
@@ -169,8 +171,8 @@ fun MultiDevicesScreen(
     val firebaseUser by remember { Firebase.auth.authStateFlow() }
         .collectAsStateWithLifecycle(initialValue = try { Firebase.auth.currentUser } catch (_: Exception) { null })
 
-    val canManageActiveBusiness = remember(activeBusiness, deviceAuth) {
-        DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness, deviceAuth)
+    val canManageActiveBusiness = remember(activeBusiness, rawDeviceAuth) {
+        DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness, rawDeviceAuth)
     }
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Main Phone: Share OTP & Devices, 1 = 2nd Phone: Link Here, 2 = Guide
@@ -204,14 +206,13 @@ fun MultiDevicesScreen(
     var offlineApprovePerm by remember { mutableStateOf(DeviceAuthInfo.PERMISSION_READ_WRITE) }
     var offlineReplyPhoneInput by remember { mutableStateOf("") }
 
-    // State for Tab 1 (Link 2nd Phone)
-    var allowSecondaryOverrideOnAdmin by remember { mutableStateOf(false) }
+    // State for Tab 1 (Link another business as a separate profile or link this 2nd phone)
     var secondPhoneShowBarcodeMode by remember { mutableStateOf(false) } // false = Camera Scanner, true = Show My Barcode
     val secondPhoneLanPin = remember { WifiPairingManager.generateSixDigitPin() }
     var secondPhoneLanPort by remember { mutableIntStateOf(0) }
     var directOtpInput by remember { mutableStateOf("") }
     var isLinkingDirectOtp by remember { mutableStateOf(false) }
-    var mainAdminPhoneInput by remember { mutableStateOf(if (deviceAuth.isPrimaryAdmin) deviceAuth.registeredPhoneNumber.ifEmpty { "03001234567" } else "") }
+    var mainAdminPhoneInput by remember { mutableStateOf("") }
     var thisDeviceNameInput by remember { mutableStateOf("Counter 2 (کاؤنٹر فون)") }
     var thisUserNameInput by remember { mutableStateOf("") }
     var offlineLinkRequestCode by remember {
@@ -254,7 +255,7 @@ fun MultiDevicesScreen(
                 cloudInviteToken = activeQrInviteToken.orEmpty(),
                 mainDeviceName = deviceAuth.deviceName,
                 businessSyncId = activeBusiness.syncId,
-                senderDeviceId = deviceAuth.deviceId
+                senderDeviceId = rawDeviceAuth.ownDeviceId.ifBlank { rawDeviceAuth.deviceId }
             )
             handle = WifiPairingManager.startMainHostServer(effectiveMainLanPin, grant) { linkedDevName, perm ->
                 mainHandler.post {
@@ -568,6 +569,37 @@ fun MultiDevicesScreen(
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Text("Clear Error", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        if (isTestingBlock) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .testTag("multi_device_open_oauth_consent_button"),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text("Open OAuth Consent (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        CloudConsoleNavigator.copyText(
+                                            context,
+                                            CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                            "SHA-1 & Console Info"
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .weight(0.7f)
+                                        .testTag("multi_device_copy_sha1_button"),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text("Copy SHA-1", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                     }
@@ -939,7 +971,7 @@ fun MultiDevicesScreen(
                                                 ownerName = activeBusiness.ownerName,
                                                 ownerPhone = deviceAuth.registeredPhoneNumber,
                                                 businessSyncId = activeBusiness.syncId,
-                                                senderDeviceId = deviceAuth.deviceId
+                                                senderDeviceId = rawDeviceAuth.ownDeviceId.ifBlank { rawDeviceAuth.deviceId }
                                             )
                                         )
                                     } else ""
@@ -1809,52 +1841,35 @@ fun MultiDevicesScreen(
                             }
                         }
 
-                        if (deviceAuth.isPrimaryAdmin && !allowSecondaryOverrideOnAdmin) {
+                        if (rawDeviceAuth.isPrimaryAdmin || rawDeviceAuth.hasOwnMainAccount) {
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("admin_tab1_role_guard_card"),
+                                    .testTag("admin_tab1_dual_profile_info_card"),
                                 shape = RoundedCornerShape(12.dp),
-                                color = adaptiveWarningContainer(),
-                                border = BorderStroke(1.25.dp, Color(0xFFD97706).copy(alpha = 0.5f))
+                                color = adaptiveBrandContainer(),
+                                border = BorderStroke(1.25.dp, adaptiveBrandBorder())
                             ) {
                                 Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = "👑 یہ موبائل پہلے سے مین ایڈمن (Main Admin) ہے",
+                                        text = "👑 ڈوئل پروفائل موڈ: اپنی دکان برقرار رکھتے ہوئے نیا کاروبار لنک کریں",
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                        color = adaptiveWarningText()
+                                        fontSize = 12.5.sp,
+                                        color = adaptiveBrandAccent()
                                     )
                                     Text(
-                                        text = "مزید موبائلز (2، 3، 10+) جوڑنے کے لیے '1. مین فون (OTP/QR)' ٹیب استعمال کریں۔ یہ ٹیب صرف اس نئے فون پر کھولنے کے لیے ہے جسے آپ مین اکاؤنٹ سے جوڑنا چاہتے ہیں۔",
+                                        text = "کسی دوسرے مین موبائل کا 6 ہندسوں کا OTP یا QR درج کرنے سے وہ کاروبار ایک الگ 2nd Profile کے طور پر جڑ جائے گا، جبکہ آپ اپنی دکان کے مین ایڈمن رہیں گے اور خود بھی دوسرے موبائلز لنک کر سکیں گے۔",
                                         fontSize = 11.sp,
-                                        color = adaptiveWarningText()
+                                        color = adaptiveSecondaryText()
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                        Button(
-                                            onClick = { selectedTab = 0 },
-                                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
-                                            modifier = Modifier.weight(1f),
-                                            shape = RoundedCornerShape(8.dp)
-                                        ) {
-                                            Text("1. مین فون ٹیب پر جائیں", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                        OutlinedButton(
-                                            onClick = { allowSecondaryOverrideOnAdmin = true },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .testTag("unlock_secondary_link_on_admin_button"),
-                                            shape = RoundedCornerShape(8.dp)
-                                        ) {
-                                            Text("Switch Device Mode", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
                                 }
                             }
-                        } else {
+                        }
+
+                        run {
                             if (firebaseUser == null) {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2043,13 +2058,14 @@ fun MultiDevicesScreen(
                                     }
                                 } else {
                                     val secondLocalIp = remember(secondPhoneShowBarcodeMode) { WifiPairingManager.getLocalWifiIpv4Address() }
-                                    val myPayload = remember(secondLocalIp, secondPhoneLanPort, secondPhoneLanPin, thisDeviceNameInput, deviceAuth.deviceId) {
+                                    val mySenderDevId = rawDeviceAuth.ownDeviceId.ifBlank { rawDeviceAuth.deviceId }
+                                    val myPayload = remember(secondLocalIp, secondPhoneLanPort, secondPhoneLanPin, thisDeviceNameInput, mySenderDevId) {
                                         WifiPairingManager.buildNewDeviceBarcodePayload(
                                             ip = secondLocalIp,
                                             port = secondPhoneLanPort,
                                             pin = secondPhoneLanPin,
                                             deviceName = thisDeviceNameInput,
-                                            senderDeviceId = deviceAuth.deviceId
+                                            senderDeviceId = mySenderDevId
                                         )
                                     }
                                     val myBmp = remember(myPayload) { QrCodeGenerator.generateQrBitmap(myPayload, 360) }
@@ -2430,7 +2446,11 @@ fun MultiDevicesScreen(
             onQrCodeScanned = { scannedCode ->
                 val lanInvite = WifiPairingManager.parseMainBarcodePayload(scannedCode)
                 if (lanInvite != null) {
-                    if (lanInvite.senderDeviceId.isNotBlank() && lanInvite.senderDeviceId == deviceAuth.deviceId) {
+                    val isSelfQr = lanInvite.senderDeviceId.isNotBlank() && (
+                        lanInvite.senderDeviceId == rawDeviceAuth.deviceId ||
+                            (rawDeviceAuth.ownDeviceId.isNotBlank() && lanInvite.senderDeviceId == rawDeviceAuth.ownDeviceId)
+                        )
+                    if (isSelfQr) {
                         Toast.makeText(context, "❌ آپ اپنی ہی ڈیوائس کا QR کوڈ اسکین نہیں کر سکتے۔", Toast.LENGTH_LONG).show()
                         return@BarcodeScannerModal
                     }
@@ -2482,7 +2502,11 @@ fun MultiDevicesScreen(
                     Toast.makeText(context, "❌ یہ 2nd فون کا لنک بارکوڈ نہیں ہے۔ 2nd فون پر 'Show My Barcode' آن کریں۔", Toast.LENGTH_LONG).show()
                     return@BarcodeScannerModal
                 }
-                if (req.senderDeviceId.isNotBlank() && req.senderDeviceId == deviceAuth.deviceId) {
+                val isSelfReqQr = req.senderDeviceId.isNotBlank() && (
+                    req.senderDeviceId == rawDeviceAuth.deviceId ||
+                        (rawDeviceAuth.ownDeviceId.isNotBlank() && req.senderDeviceId == rawDeviceAuth.ownDeviceId)
+                    )
+                if (isSelfReqQr) {
                     Toast.makeText(context, "❌ یہ اسی ڈیوائس کا بارکوڈ ہے۔ براہِ کرم 2nd فون کا بارکوڈ اسکین کریں۔", Toast.LENGTH_LONG).show()
                     return@BarcodeScannerModal
                 }
@@ -2495,7 +2519,7 @@ fun MultiDevicesScreen(
                     cloudInviteToken = activeQrInviteToken.orEmpty(),
                     mainDeviceName = deviceAuth.deviceName,
                     businessSyncId = activeBusiness.syncId,
-                    senderDeviceId = deviceAuth.deviceId
+                    senderDeviceId = rawDeviceAuth.ownDeviceId.ifBlank { rawDeviceAuth.deviceId }
                 )
                 coroutineScope.launch {
                     val pushRes = WifiPairingManager.pushGrantToNewDevice(req, grant)

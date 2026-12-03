@@ -82,6 +82,7 @@ import com.example.ui.theme.adaptiveBrandContainer
 import com.example.ui.theme.adaptiveSecondaryText
 import com.example.ui.theme.adaptiveSuccessContainer
 import com.example.ui.theme.adaptiveSuccessText
+import com.example.util.CloudConsoleNavigator
 import com.example.util.GoogleAuthDiagnostic
 import com.example.util.GoogleAuthErrorKind
 import com.example.util.GoogleAuthHelper
@@ -390,6 +391,36 @@ fun AuthScreen(
                                 ) {
                                     Text("Google Account Picker (متبادل لاگ ان)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
+                                if (authDiagnostic?.kind == GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                                            modifier = Modifier.weight(1.3f).testTag("auth_open_oauth_consent_button"),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("Open OAuth Console (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                CloudConsoleNavigator.copyText(
+                                                    context,
+                                                    CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                                    "SHA-1 & Console Info"
+                                                )
+                                            },
+                                            modifier = Modifier.weight(0.7f).testTag("auth_copy_sha1_button"),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("Copy SHA-1", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -435,7 +466,7 @@ fun AuthScreen(
                             text = if (showEmailPasswordSection) {
                                 "Email / Password بند کریں"
                             } else {
-                                "کوئی بھی Gmail / Email و Password سے لاگ ان یا رجسٹر کریں"
+                                "ٹیسٹرز کے لیے فوری Gmail/Email + Password لاگ ان (بغیر 403 Block)"
                             },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold

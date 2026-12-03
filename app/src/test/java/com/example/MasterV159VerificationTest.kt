@@ -7,6 +7,8 @@ import com.example.data.cloud.GoogleDriveSyncManager
 import com.example.util.AccountLookupValidator
 import com.example.util.AppLockManager
 import com.example.util.BackupSummaryFormatter
+import com.example.util.CloudConsoleNavigator
+import com.example.util.EscrowVaultHelper
 import com.example.util.GoogleAuthErrorKind
 import com.example.util.GoogleAuthHelper
 import com.example.util.InviteExpiryHelper
@@ -221,5 +223,46 @@ class MasterV159VerificationTest {
 
         val configDiag = GoogleAuthHelper.diagnoseAuthError(IllegalStateException("DEVELOPER_ERROR status code: 10"))
         assertEquals(GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK, configDiag.kind)
+    }
+
+    @Test
+    fun cloudConsoleNavigator_buildsAccurateProjectDeepLinksWithFallback() {
+        assertEquals(
+            "https://console.cloud.google.com/apis/credentials/consent?project=gen-lang-client-0449223607",
+            CloudConsoleNavigator.oauthConsentScreenUrl("   ")
+        )
+        assertEquals(
+            "https://console.cloud.google.com/apis/credentials/consent?project=my-custom-proj",
+            CloudConsoleNavigator.oauthConsentScreenUrl(" my-custom-proj ")
+        )
+        assertEquals(
+            "https://console.cloud.google.com/apis/library/drive.googleapis.com?project=my-custom-proj",
+            CloudConsoleNavigator.driveApiLibraryUrl("my-custom-proj")
+        )
+        assertEquals(
+            "https://console.firebase.google.com/project/my-custom-proj/authentication/providers",
+            CloudConsoleNavigator.firebaseAuthProvidersUrl("my-custom-proj")
+        )
+    }
+
+    @Test
+    fun escrowVaultHelper_normalizesAndMasksAnyValidEmail() {
+        assertTrue(EscrowVaultHelper.isValidGmail("  Owner.Shop@Business.org "))
+        assertFalse(EscrowVaultHelper.isValidGmail("   "))
+        val docId = EscrowVaultHelper.deriveVaultKey("  Owner.Shop@Gmail.com ")
+        assertTrue(docId.startsWith("vlt_"))
+        assertEquals(docId, EscrowVaultHelper.deriveVaultKey("owner.shop@gmail.com"))
+        val masked = EscrowVaultHelper.maskEmail("qurbanm34@gmail.com")
+        assertTrue(masked.contains("@gmail.com"))
+        assertFalse(masked.contains("qurbanm34"))
+    }
+
+    @Test
+    fun cloudSyncErrorClassifier_surfacesHelpfulAppCheckMessage() {
+        val classified = CloudSyncErrorClassifier.classify(
+            IllegalStateException("Firebase AppCheck attestation token failed")
+        )
+        assertFalse(classified.isOfflineOrTransient)
+        assertTrue(classified.userFriendlyMessage.contains("App Check", ignoreCase = true))
     }
 }

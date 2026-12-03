@@ -109,7 +109,7 @@ fun PurchasesScreen(
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val erpConfig by viewModel.erpConfig.collectAsStateWithLifecycle()
     val products by viewModel.products.collectAsStateWithLifecycle()
     val allParties by viewModel.allParties.collectAsStateWithLifecycle()

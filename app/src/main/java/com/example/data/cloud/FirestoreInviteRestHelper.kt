@@ -331,6 +331,213 @@ internal object FirestoreInviteRestHelper {
         )
     }
 
+    internal data class RestWorkspaceMeta(
+        val ownerUid: String,
+        val ownerEmail: String,
+        val memberUids: List<String>,
+        val memberRoles: Map<String, String>
+    )
+
+    suspend fun getWorkspaceMetaViaRest(
+        context: Context,
+        user: FirebaseUser,
+        workspaceId: String
+    ): Result<RestWorkspaceMeta?> = withContext(Dispatchers.IO) {
+        val (projectId, dbId) = resolveProjectAndDb(context)
+            ?: return@withContext Result.failure(IllegalStateException("Firebase project config missing"))
+        val (idToken, appCheckToken) = fetchTokens(user)
+        if (idToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Firebase Auth token unavailable"))
+        }
+        val url = "https://firestore.googleapis.com/v1/projects/$projectId/databases/$dbId/documents/workspaces/$workspaceId"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .get()
+            .header("Authorization", "Bearer $idToken")
+        if (!appCheckToken.isNullOrBlank()) {
+            reqBuilder.header("X-Firebase-AppCheck", appCheckToken)
+        }
+        try {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                when (resp.code) {
+                    200 -> {
+                        val fields = JSONObject(bodyStr).optJSONObject("fields")
+                            ?: return@withContext Result.success(null)
+                        val ownerUid = fields.optJSONObject("ownerUid")?.optString("stringValue", "").orEmpty()
+                        val ownerEmail = fields.optJSONObject("ownerEmail")?.optString("stringValue", "").orEmpty()
+                        val memberArr = fields.optJSONObject("memberUids")
+                            ?.optJSONObject("arrayValue")
+                            ?.optJSONArray("values")
+                        val members = mutableListOf<String>()
+                        if (memberArr != null) {
+                            for (i in 0 until memberArr.length()) {
+                                val v = memberArr.optJSONObject(i)?.optString("stringValue", "").orEmpty()
+                                if (v.isNotBlank()) members.add(v)
+                            }
+                        }
+                        val rolesFields = fields.optJSONObject("memberRoles")
+                            ?.optJSONObject("mapValue")
+                            ?.optJSONObject("fields")
+                        val roles = mutableMapOf<String, String>()
+                        if (rolesFields != null) {
+                            val keys = rolesFields.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val roleVal = rolesFields.optJSONObject(k)?.optString("stringValue", "").orEmpty()
+                                if (roleVal.isNotBlank()) roles[k] = roleVal
+                            }
+                        }
+                        Result.success(
+                            RestWorkspaceMeta(
+                                ownerUid = ownerUid,
+                                ownerEmail = ownerEmail,
+                                memberUids = members,
+                                memberRoles = roles
+                            )
+                        )
+                    }
+                    404 -> Result.success(null)
+                    401 -> Result.failure(IllegalStateException("UNAUTHENTICATED: HTTP 401"))
+                    403 -> Result.failure(IllegalStateException("PERMISSION_DENIED: $bodyStr"))
+                    else -> Result.failure(IOException("Firestore REST workspace get HTTP ${resp.code}: $bodyStr"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadCloudVaultViaRest(
+        context: Context,
+        user: FirebaseUser,
+        workspaceId: String,
+        backupDocId: String,
+        adminUid: String,
+        memberUids: List<String>,
+        deviceId: String,
+        deviceName: String,
+        ownerEmail: String,
+        roleType: String,
+        contentHash: String,
+        payloadJson: String,
+        updatedAtMillis: Long
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val (projectId, dbId) = resolveProjectAndDb(context)
+            ?: return@withContext Result.failure(IllegalStateException("Firebase project config missing"))
+        val (idToken, appCheckToken) = fetchTokens(user)
+        if (idToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Firebase Auth token unavailable"))
+        }
+        val docPath = "projects/$projectId/databases/$dbId/documents/workspaces/$workspaceId/cloud_backups/$backupDocId"
+        val memberJsonArr = JSONArray().apply {
+            memberUids.distinct().take(60).forEach { uid -> put(strVal(uid)) }
+        }
+        val fields = JSONObject().apply {
+            put("workspaceId", strVal(workspaceId))
+            put("adminUid", strVal(adminUid))
+            put("memberUids", JSONObject().put("arrayValue", JSONObject().put("values", memberJsonArr)))
+            put("deviceId", strVal(deviceId))
+            put("deviceName", strVal(deviceName))
+            put("ownerEmail", strVal(ownerEmail))
+            put("roleType", strVal(roleType))
+            put("contentHash", strVal(contentHash))
+            put("payloadJson", strVal(payloadJson))
+            put("updatedAtMillis", intVal(updatedAtMillis))
+        }
+        val writeObj = JSONObject().apply {
+            put("update", JSONObject().apply {
+                put("name", docPath)
+                put("fields", fields)
+            })
+            put("updateTransforms", JSONArray().apply {
+                put(JSONObject().put("fieldPath", "createdAt").put("setToServerValue", "REQUEST_TIME"))
+                put(JSONObject().put("fieldPath", "updatedAt").put("setToServerValue", "REQUEST_TIME"))
+            })
+        }
+        val body = JSONObject().put("writes", JSONArray().put(writeObj)).toString()
+        val url = "https://firestore.googleapis.com/v1/projects/$projectId/databases/$dbId/documents:commit"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(body.toRequestBody(JSON_MEDIA))
+            .header("Authorization", "Bearer $idToken")
+        if (!appCheckToken.isNullOrBlank()) {
+            reqBuilder.header("X-Firebase-AppCheck", appCheckToken)
+        }
+        try {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val respStr = resp.body?.string().orEmpty()
+                when (resp.code) {
+                    in 200..299 -> Result.success(backupDocId)
+                    401 -> Result.failure(IllegalStateException("UNAUTHENTICATED: HTTP 401"))
+                    403 -> Result.failure(IllegalStateException("PERMISSION_DENIED: $respStr"))
+                    else -> Result.failure(IOException("Firestore REST Cloud Vault HTTP ${resp.code}: $respStr"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadEscrowVaultViaRest(
+        context: Context,
+        user: FirebaseUser,
+        vaultKey: String,
+        ownerEmail: String,
+        workspaceId: String,
+        businessName: String,
+        snapshotJson: String,
+        updatedAtMillis: Long
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val (projectId, dbId) = resolveProjectAndDb(context)
+            ?: return@withContext Result.failure(IllegalStateException("Firebase project config missing"))
+        val (idToken, appCheckToken) = fetchTokens(user)
+        if (idToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Firebase Auth token unavailable"))
+        }
+        val docPath = "projects/$projectId/databases/$dbId/documents/recovery_vault/$vaultKey"
+        val fields = JSONObject().apply {
+            put("ownerUid", strVal(user.uid))
+            put("ownerEmail", strVal(ownerEmail))
+            put("workspaceId", strVal(workspaceId))
+            put("businessName", strVal(businessName))
+            put("snapshotJson", strVal(snapshotJson))
+            put("updatedAtMillis", intVal(updatedAtMillis))
+        }
+        val writeObj = JSONObject().apply {
+            put("update", JSONObject().apply {
+                put("name", docPath)
+                put("fields", fields)
+            })
+            put("updateTransforms", JSONArray().apply {
+                put(JSONObject().put("fieldPath", "createdAt").put("setToServerValue", "REQUEST_TIME"))
+                put(JSONObject().put("fieldPath", "updatedAt").put("setToServerValue", "REQUEST_TIME"))
+            })
+        }
+        val body = JSONObject().put("writes", JSONArray().put(writeObj)).toString()
+        val url = "https://firestore.googleapis.com/v1/projects/$projectId/databases/$dbId/documents:commit"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(body.toRequestBody(JSON_MEDIA))
+            .header("Authorization", "Bearer $idToken")
+        if (!appCheckToken.isNullOrBlank()) {
+            reqBuilder.header("X-Firebase-AppCheck", appCheckToken)
+        }
+        try {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val respStr = resp.body?.string().orEmpty()
+                when (resp.code) {
+                    in 200..299 -> Result.success(vaultKey)
+                    401 -> Result.failure(IllegalStateException("UNAUTHENTICATED: HTTP 401"))
+                    403 -> Result.failure(IllegalStateException("PERMISSION_DENIED: $respStr"))
+                    else -> Result.failure(IOException("Firestore REST Escrow Vault HTTP ${resp.code}: $respStr"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun strVal(v: String) = JSONObject().put("stringValue", v)
     private fun intVal(v: Long) = JSONObject().put("integerValue", v.toString())
     private fun boolVal(v: Boolean) = JSONObject().put("booleanValue", v)

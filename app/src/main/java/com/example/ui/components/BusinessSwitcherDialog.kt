@@ -100,8 +100,8 @@ fun switchableBusinessesForDevice(
     deviceAuth: DeviceAuthInfo
 ): List<BusinessProfile> {
     val activeList = businesses.filter { !it.isDeleted && !it.isArchived }
-    if (deviceAuth.isPrimaryAdmin) {
-        // Case 3: Admin NEVER displays or imports a 2nd device's private profiles
+    if (deviceAuth.isPrimaryAdmin && deviceAuth.linkedBusinessSyncIds.isEmpty()) {
+        // Case 3: Pure Admin (without linked external shops) NEVER displays or imports a 2nd device's private profiles
         val adminOwn = activeList.filter { biz ->
             val creator = biz.createdByDeviceId.trim()
             val isLinkedExternal = biz.syncId.isNotBlank() && biz.syncId in deviceAuth.linkedBusinessSyncIds
@@ -115,8 +115,12 @@ fun switchableBusinessesForDevice(
     val ownDevId = deviceAuth.ownDeviceId.trim()
     val ownBusinesses = activeList.filter { biz ->
         val creator = biz.createdByDeviceId.trim()
-        (ownDevId.isNotBlank() && creator == ownDevId) ||
-            (myDevId.isNotBlank() && creator == myDevId)
+        val isLinkedExternal = biz.syncId.isNotBlank() && biz.syncId in deviceAuth.linkedBusinessSyncIds
+        !isLinkedExternal && (
+            (ownDevId.isNotBlank() && creator == ownDevId) ||
+                (myDevId.isNotBlank() && creator == myDevId) ||
+                (deviceAuth.hasOwnMainAccount && creator.isBlank())
+            )
     }
     val linkedBusinesses = if (deviceAuth.linkedBusinessSyncIds.isNotEmpty()) {
         activeList.filter { it.syncId in deviceAuth.linkedBusinessSyncIds }
@@ -157,6 +161,7 @@ fun BusinessSwitcherDialog(
 ) {
     val context = LocalContext.current
     val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val effectiveAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingBusiness by remember { mutableStateOf<BusinessProfile?>(null) }
     var deletingBusinessId by remember { mutableStateOf<Long?>(null) }
@@ -215,9 +220,10 @@ fun BusinessSwitcherDialog(
                             ) {
                                 Text(
                                     text = when {
-                                        deviceAuth.isPrimaryAdmin && switchableList.size > 1 -> "Multi-Store Profiles"
-                                        deviceAuth.isPrimaryAdmin -> "Primary Profile"
-                                        else -> formatLinkedDeviceBanner(deviceAuth)
+                                        effectiveAuth.isPrimaryAdmin && deviceAuth.linkedBusinessSyncIds.isNotEmpty() -> "My Profile (Main Admin)"
+                                        effectiveAuth.isPrimaryAdmin && switchableList.size > 1 -> "Multi-Store Profiles"
+                                        effectiveAuth.isPrimaryAdmin -> "Primary Profile"
+                                        else -> formatLinkedDeviceBanner(effectiveAuth)
                                     },
                                     color = Color.White,
                                     fontSize = 10.sp,
@@ -295,7 +301,7 @@ fun BusinessSwitcherDialog(
                                     )
                                 } else {
                                     Text(
-                                        text = "${activeBiz.businessType} • ${formatLinkedDeviceBanner(deviceAuth)}",
+                                        text = "${activeBiz.businessType} • ${formatLinkedDeviceBanner(effectiveAuth)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = adaptiveSecondaryText()
                                     )
@@ -359,7 +365,7 @@ fun BusinessSwitcherDialog(
                                 }
                             }
 
-                            if (deviceAuth.canWriteData) {
+                            if (effectiveAuth.canWriteData || deviceAuth.hasOwnMainAccount || deviceAuth.isPrimaryAdmin) {
                                 OutlinedButton(
                                     onClick = { showCreateDialog = true },
                                     modifier = Modifier
@@ -375,7 +381,7 @@ fun BusinessSwitcherDialog(
                             }
                         }
 
-                        if (!deviceAuth.isPrimaryAdmin) {
+                        if (!effectiveAuth.isPrimaryAdmin) {
                             Spacer(modifier = Modifier.height(10.dp))
                             Surface(
                                 modifier = Modifier
@@ -386,7 +392,7 @@ fun BusinessSwitcherDialog(
                                 border = BorderStroke(1.dp, adaptiveBrandBorder())
                             ) {
                                 Text(
-                                    text = "${formatLinkedDeviceBanner(deviceAuth)} • اس ڈیوائس کی تمام انٹریاں مین اکاؤنٹ کے ساتھ خودکار سنک ہو رہی ہیں۔",
+                                    text = "${formatLinkedDeviceBanner(effectiveAuth)} • یہ منسلک بزنس پروفائل ہے؛ اس کا کھاتہ اور سیٹنگز آپ کی اپنی دکان سے مکمل الگ رہتی ہیں۔",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = adaptiveBrandAccent(),
                                     fontWeight = FontWeight.SemiBold,
@@ -426,8 +432,9 @@ fun BusinessSwitcherDialog(
                                     fontSize = 13.sp
                                 )
                             }
+                            val hasDual = deviceAuth.hasOwnMainAccount && deviceAuth.linkedBusinessSyncIds.isNotEmpty()
                             Text(
-                                text = "${switchableList.size} Profiles",
+                                text = if (hasDual) "${switchableList.size} Profiles (Own + Linked)" else "${switchableList.size} Profiles",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = adaptiveSecondaryText()
                             )
@@ -438,6 +445,7 @@ fun BusinessSwitcherDialog(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             switchableList.forEach { biz ->
                             val isSelected = biz.id == activeBusinessId
+                            val canManageCard = DeviceRegistrationManager.canDeviceManageBusiness(biz, deviceAuth)
                             val initial = biz.name.trim().take(1).uppercase().ifEmpty { "B" }
 
                             OutlinedCard(
@@ -488,6 +496,22 @@ fun BusinessSwitcherDialog(
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 13.sp
                                                 )
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(
+                                                            if (canManageCard) adaptiveSuccessContainer() else adaptiveBrandContainer(),
+                                                            RoundedCornerShape(4.dp)
+                                                        )
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (canManageCard) "👑 My Profile" else "🔗 Linked",
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (canManageCard) adaptiveSuccessText() else adaptiveBrandAccent()
+                                                    )
+                                                }
                                                 if (isSelected) {
                                                     Spacer(modifier = Modifier.width(4.dp))
                                                     Text(
@@ -499,26 +523,32 @@ fun BusinessSwitcherDialog(
                                                 }
                                             }
                                             Text(
-                                                text = "${biz.businessType} • ${biz.phone.ifEmpty { "No phone" }}",
+                                                text = if (canManageCard) {
+                                                    "${biz.businessType} • ${biz.phone.ifEmpty { "My Main Admin Shop" }}"
+                                                } else {
+                                                    "${biz.businessType} • منسلک کاروبار (Separate Workspace)"
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = adaptiveSecondaryText()
                                             )
                                         }
                                     }
 
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        IconButton(
-                                            onClick = { editingBusiness = biz },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(Icons.Default.Edit, contentDescription = "Edit Profile", tint = adaptiveBrandAccent(), modifier = Modifier.size(16.dp))
-                                        }
-                                        if (switchableList.size > 1 && !isSelected) {
+                                    if (canManageCard) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
                                             IconButton(
-                                                onClick = { deletingBusinessId = biz.id },
+                                                onClick = { editingBusiness = biz },
                                                 modifier = Modifier.size(32.dp)
                                             ) {
-                                                Icon(Icons.Default.Delete, contentDescription = "Delete Profile", tint = CrimsonLoss, modifier = Modifier.size(16.dp))
+                                                Icon(Icons.Default.Edit, contentDescription = "Edit Profile", tint = adaptiveBrandAccent(), modifier = Modifier.size(16.dp))
+                                            }
+                                            if (switchableList.size > 1 && !isSelected) {
+                                                IconButton(
+                                                    onClick = { deletingBusinessId = biz.id },
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Delete, contentDescription = "Delete Profile", tint = CrimsonLoss, modifier = Modifier.size(16.dp))
+                                                }
                                             }
                                         }
                                     }

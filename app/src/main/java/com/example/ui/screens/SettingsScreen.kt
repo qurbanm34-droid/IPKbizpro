@@ -109,6 +109,7 @@ import com.example.ui.theme.resolveFontFamily
 import com.example.util.AppLockConfig
 import com.example.util.AppLockManager
 import com.example.util.AppNotificationHelper
+import com.example.util.CloudConsoleNavigator
 import com.example.util.ErpConfig
 import com.example.util.GoogleAuthErrorKind
 import com.google.firebase.Firebase
@@ -124,7 +125,8 @@ fun SettingsScreen(
     val themeConfig by viewModel.themeConfig.collectAsStateWithLifecycle()
     val activeBusiness by viewModel.activeBusiness.collectAsStateWithLifecycle()
     val allBusinesses by viewModel.allBusinesses.collectAsStateWithLifecycle()
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val rawDeviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val linkedDevices by viewModel.linkedDevices.collectAsStateWithLifecycle()
     val pairingOtpResult by viewModel.pairingOtpResult.collectAsStateWithLifecycle()
     val erpConfig by viewModel.erpConfig.collectAsStateWithLifecycle()
@@ -250,6 +252,31 @@ fun SettingsScreen(
                                         Text("Clear Error", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
+                                if (diag.kind == GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                                            modifier = Modifier.weight(1.3f).testTag("settings_open_oauth_consent_button"),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text("Open OAuth Consent (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                CloudConsoleNavigator.copyText(
+                                                    context,
+                                                    CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                                    "SHA-1 & Console Info"
+                                                )
+                                            },
+                                            modifier = Modifier.weight(0.7f).testTag("settings_copy_sha1_button"),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text("Copy SHA-1", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -341,8 +368,8 @@ fun SettingsScreen(
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val switchableStores = remember(allBusinesses, deviceAuth) {
-                        switchableBusinessesForDevice(allBusinesses, deviceAuth)
+                    val switchableStores = remember(allBusinesses, rawDeviceAuth) {
+                        switchableBusinessesForDevice(allBusinesses, rawDeviceAuth)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -380,6 +407,7 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 text = when {
+                                    switchableStores.size > 1 -> "${switchableStores.size} کاروبار"
                                     deviceAuth.isPrimaryAdmin && allBusinesses.size > 1 -> "${allBusinesses.size} کاروبار"
                                     deviceAuth.isPrimaryAdmin -> "Single Profile"
                                     else -> "Linked"

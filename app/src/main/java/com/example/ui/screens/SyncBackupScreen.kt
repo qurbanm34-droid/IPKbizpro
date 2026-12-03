@@ -99,14 +99,23 @@ import com.example.data.BackupContent
 import com.example.data.BackupManager
 import com.example.ui.VyaparViewModel
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import com.example.data.cloud.AutoSyncPolicy
 import com.example.data.cloud.CloudSyncState
 import com.example.data.cloud.ConnectivityStatus
 import com.example.util.BackupSummaryFormatter
+import com.example.util.CloudConsoleNavigator
 import com.example.util.EscrowVaultHelper
 import com.example.util.GoogleAuthErrorKind
 import com.example.ui.theme.BrandGoldDark
@@ -157,13 +166,15 @@ fun SyncBackupScreen(
     val failedSyncCount by viewModel.failedSyncCount.collectAsStateWithLifecycle()
     val unresolvedConflicts by viewModel.unresolvedConflicts.collectAsStateWithLifecycle()
 
-    val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
+    val deviceAuth by viewModel.effectiveDeviceAuth.collectAsStateWithLifecycle()
     val registeredGmail by viewModel.registeredGmail.collectAsStateWithLifecycle()
     val originalAdminGmail by viewModel.originalAdminGmail.collectAsStateWithLifecycle()
     val isDriveAuthorized by viewModel.isDriveAuthorized.collectAsStateWithLifecycle()
     val driveNeedsConsent by viewModel.driveNeedsConsent.collectAsStateWithLifecycle()
     val autoDriveSyncEnabled by viewModel.autoDriveSyncEnabled.collectAsStateWithLifecycle()
     val lastDriveSyncTime by viewModel.lastDriveSyncTime.collectAsStateWithLifecycle()
+    val lastCloudVaultSyncTime by viewModel.lastCloudVaultSyncTime.collectAsStateWithLifecycle()
+    val cloudVaultError by viewModel.cloudVaultError.collectAsStateWithLifecycle()
     val lastDriveSyncError by viewModel.lastDriveSyncError.collectAsStateWithLifecycle()
     val isDriveSyncing by viewModel.isDriveSyncing.collectAsStateWithLifecycle()
     val lastEscrowSyncTime by viewModel.lastEscrowSyncTime.collectAsStateWithLifecycle()
@@ -172,6 +183,12 @@ fun SyncBackupScreen(
     val isGoogleSigningIn by viewModel.isGoogleSignInInProgress.collectAsStateWithLifecycle()
     val firebaseUser by remember { Firebase.auth.authStateFlow() }
         .collectAsStateWithLifecycle(initialValue = try { Firebase.auth.currentUser } catch (_: Exception) { null })
+
+    var showEmailCloudForm by rememberSaveable { mutableStateOf(false) }
+    var emailCloudInput by rememberSaveable { mutableStateOf("") }
+    var emailCloudPassword by remember { mutableStateOf("") }
+    var showEmailCloudPassword by remember { mutableStateOf(false) }
+    var showConsoleSetupCard by rememberSaveable { mutableStateOf(false) }
 
     var shareScope by remember { mutableStateOf("SINGLE_BUSINESS") } // "SINGLE_BUSINESS" or "ALL_BUSINESSES"
 
@@ -301,6 +318,7 @@ fun SyncBackupScreen(
         item {
             val latestBackupTs = BackupSummaryFormatter.latestBackupTimestamp(
                 lastCloudSyncTime,
+                lastCloudVaultSyncTime,
                 lastDriveSyncTime,
                 lastEscrowSyncTime,
                 lastAutoBackupTime,
@@ -318,7 +336,7 @@ fun SyncBackupScreen(
             )
             val sizeSummary = BackupSummaryFormatter.formatSizeBytes(effectiveBytes)
             val locationsSummary = BackupSummaryFormatter.resolveStorageLocations(
-                hasCloudVault = lastCloudSyncTime > 0L || lastEscrowSyncTime > 0L || firebaseUser != null,
+                hasCloudVault = lastCloudSyncTime > 0L || lastCloudVaultSyncTime > 0L || lastEscrowSyncTime > 0L || firebaseUser != null,
                 hasGoogleDrive = lastDriveSyncTime > 0L || isDriveAuthorized,
                 hasPublicDownloadsBackup = publicDownloadBackups.isNotEmpty() || AutoBackupManager.isAutoBackupEnabled(context)
             )
@@ -449,28 +467,32 @@ fun SyncBackupScreen(
                 connectivityStatus == ConnectivityStatus.NO_INTERNET_ON_NETWORK ||
                 cloudSyncState == CloudSyncState.OFFLINE
             val isDriveApiDisabled = lastDriveSyncError?.contains("Google Drive API is not enabled", ignoreCase = true) == true ||
-                lastDriveSyncError?.contains("Cloud Console", ignoreCase = true) == true
-            val isAuthReconnectRequired = (firebaseUser != null && !isDriveApiDisabled && (
+                lastDriveSyncError?.contains("Cloud Console", ignoreCase = true) == true ||
+                lastDriveSyncError?.contains("accessNotConfigured", ignoreCase = true) == true
+            val isDriveReconnectRequired = firebaseUser != null && !isDriveApiDisabled && (
                 (lastDriveSyncError?.contains("Reconnect", ignoreCase = true) == true) ||
                     (lastDriveSyncError?.contains("Testing", ignoreCase = true) == true) ||
                     (lastDriveSyncError?.contains("403", ignoreCase = true) == true) ||
                     (lastDriveSyncError?.contains("permission expired", ignoreCase = true) == true)
-                )) || googleAuthDiagnostic != null
-            val isDriveConsentPending = firebaseUser != null && !isDriveApiDisabled && !isAuthReconnectRequired && driveNeedsConsent
+                )
+            val isAuthReconnectRequired = isDriveReconnectRequired || googleAuthDiagnostic != null
+            val isDriveConsentPending = firebaseUser != null && !isDriveApiDisabled && !isDriveReconnectRequired && driveNeedsConsent
+            val vaultHasError = !cloudVaultError.isNullOrBlank()
+            val hasCloudFailure = cloudSyncState == CloudSyncState.FAILED || failedSyncCount > 0 || vaultHasError
             val containerColor = when {
-                cloudSyncState == CloudSyncState.FAILED || failedSyncCount > 0 || isAuthReconnectRequired -> adaptiveDangerContainer()
-                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 || isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningContainer()
+                hasCloudFailure || googleAuthDiagnostic != null -> adaptiveDangerContainer()
+                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 || isDriveReconnectRequired || isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningContainer()
                 else -> adaptiveSuccessContainer()
             }
             val statusTint = when {
-                cloudSyncState == CloudSyncState.FAILED || failedSyncCount > 0 || isAuthReconnectRequired -> adaptiveDangerText()
-                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 || isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningText()
+                hasCloudFailure || googleAuthDiagnostic != null -> adaptiveDangerText()
+                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 || isDriveReconnectRequired || isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningText()
                 else -> adaptiveSuccessText()
             }
             val syncBadge = when {
                 !effectivelyOffline && (cloudSyncState == CloudSyncState.SYNCING || isDriveSyncing) -> "Syncing"
-                isAuthReconnectRequired -> "Google Account Reconnection Required"
-                cloudSyncState == CloudSyncState.FAILED || failedSyncCount > 0 -> "Sync Failed (${connectivityStatus.label})"
+                hasCloudFailure -> "Cloud Sync / Vault Issue (${connectivityStatus.label})"
+                googleAuthDiagnostic != null -> "Google Account Attention"
                 connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE -> connectivityStatus.label
                 !effectivelyOffline && autoSyncCountdownSec > 0 -> "Automatic Retry Scheduled (${connectivityStatus.label})"
                 !effectivelyOffline && pendingSyncCount > 0 -> "Pending Sync ($pendingSyncCount) • ${connectivityStatus.label}"
@@ -478,15 +500,23 @@ fun SyncBackupScreen(
                 effectivelyOffline -> connectivityStatus.label
                 else -> connectivityStatus.label
             }
-            val backupStatusLabel = when {
-                isDriveSyncing -> "Backup In Progress"
-                isAuthReconnectRequired -> "Google Account Reconnection Required"
-                isDriveApiDisabled -> "Cloud Vault Active (Drive API Optional)"
-                isDriveConsentPending -> "Cloud Vault Active (Tap Allow for Google Drive)"
-                !lastDriveSyncError.isNullOrBlank() -> "Backup Notice"
-                lastDriveSyncTime > 0L -> "Backup Completed Successfully"
-                lastCloudSyncTime > 0L || lastEscrowSyncTime > 0L -> "Cloud Vault Active (Drive Optional)"
-                else -> "Pending first online backup"
+            val cloudVaultStatusLabel = when {
+                firebaseUser == null -> "Sign in (Google or Email) to activate Cloud Backup"
+                isDriveSyncing -> "Uploading Cloud Vault..."
+                vaultHasError -> "Cloud Vault Failed — Tap Retry below"
+                lastCloudVaultSyncTime > 0L || lastEscrowSyncTime > 0L -> "Cloud Vault Active (Firestore)"
+                lastCloudSyncTime > 0L -> "Cloud Records Synced (Tap Backup for Vault)"
+                else -> "Ready • First Cloud Backup Pending"
+            }
+            val driveCopyStatusLabel = when {
+                isDriveSyncing -> "Uploading Drive Copy..."
+                isDriveApiDisabled -> "Drive API Not Enabled (Optional)"
+                isDriveReconnectRequired -> "Drive Needs Reconnect / OAuth Publish"
+                isDriveConsentPending -> "Tap Allow for Google Drive Copy"
+                !lastDriveSyncError.isNullOrBlank() -> "Drive Notice (Cloud Vault Independent)"
+                lastDriveSyncTime > 0L -> "Synced (${SimpleDateFormat("dd-MM-yyyy hh:mm a", Locale.getDefault()).format(Date(lastDriveSyncTime))})"
+                isDriveAuthorized -> "Connected"
+                else -> if (autoDriveSyncEnabled) "Optional (Tap Allow)" else "Off"
             }
 
             ElevatedCard(
@@ -610,26 +640,37 @@ fun SyncBackupScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    val vaultTimeText = if (lastDriveSyncTime > 0L)
-                                        SimpleDateFormat("dd-MM-yyyy hh:mm a", Locale.getDefault()).format(Date(lastDriveSyncTime))
-                                    else "Pending first online sync"
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    val vaultTimeText = if (lastCloudVaultSyncTime > 0L)
+                                        SimpleDateFormat("dd-MM-yyyy hh:mm a", Locale.getDefault()).format(Date(lastCloudVaultSyncTime))
+                                    else "Pending first cloud backup"
                                     Text(
-                                        text = if (firebaseUser != null) "☁️ Cloud Backup Status: $backupStatusLabel" else "📱 Offline – Working Locally (Local Storage Active)",
+                                        text = if (firebaseUser != null) "☁️ Cloud Vault: $cloudVaultStatusLabel" else "📱 Offline – Working Locally (Local Storage Active)",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = when {
                                             firebaseUser == null -> adaptiveBrandAccent()
-                                            isAuthReconnectRequired -> adaptiveDangerText()
-                                            isDriveApiDisabled || (!isDriveSyncing && !lastDriveSyncError.isNullOrBlank()) -> adaptiveWarningText()
+                                            vaultHasError -> adaptiveDangerText()
                                             isDriveSyncing -> adaptiveBrandAccent()
-                                            else -> adaptiveSuccessText()
+                                            lastCloudVaultSyncTime > 0L || lastEscrowSyncTime > 0L -> adaptiveSuccessText()
+                                            else -> adaptiveWarningText()
                                         }
                                     )
                                     Text(
-                                        text = "Last Drive Backup: $vaultTimeText • Drive Auto-Backup: ${if (isDriveAuthorized) "Connected" else if (isDriveApiDisabled) "Cloud Vault Active" else if (autoDriveSyncEnabled) "Optional (Tap Backup)" else "Off"}",
-                                        fontSize = 11.sp,
+                                        text = "🕒 Last Cloud Vault: $vaultTimeText",
+                                        fontSize = 10.5.sp,
                                         color = adaptiveSecondaryText()
+                                    )
+                                    Text(
+                                        text = "📦 Google Drive Copy: $driveCopyStatusLabel",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = when {
+                                            isDriveReconnectRequired -> adaptiveDangerText()
+                                            isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningText()
+                                            lastDriveSyncTime > 0L -> adaptiveSuccessText()
+                                            else -> adaptiveSecondaryText()
+                                        }
                                     )
                                 }
                                 Switch(
@@ -640,50 +681,94 @@ fun SyncBackupScreen(
                                 )
                             }
 
-                            if (!lastDriveSyncError.isNullOrBlank() || isAuthReconnectRequired) {
+                            if (!lastDriveSyncError.isNullOrBlank() || isDriveReconnectRequired) {
                                 Text(
-                                    text = "Cloud / Drive Info: ${lastDriveSyncError ?: "Google Account Reconnection Required"}",
+                                    text = "Google Drive Info: ${lastDriveSyncError ?: "Google Drive Permission / OAuth Reconnect Required"}",
                                     fontSize = 11.sp,
-                                    color = if (isAuthReconnectRequired) adaptiveDangerText() else adaptiveWarningText(),
+                                    color = if (isDriveReconnectRequired) adaptiveDangerText() else adaptiveWarningText(),
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
-                            if (isAuthReconnectRequired) {
+                            if (isDriveReconnectRequired) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.reconnectGoogleDrivePermission(context) { intentSender ->
+                                                    pendingDriveRestoreIntent = false
+                                                    driveConsentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 42.dp)
+                                                .testTag("reconnect_google_drive_button"),
+                                            border = BorderStroke(1.2.dp, adaptiveDangerText()),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Icon(Icons.Default.Refresh, contentDescription = null, tint = adaptiveDangerText(), modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "Reconnect Google Account (Drive Permission)",
+                                                fontSize = 11.sp,
+                                                lineHeight = 14.sp,
+                                                maxLines = 2,
+                                                fontWeight = FontWeight.Bold,
+                                                color = adaptiveDangerText()
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { viewModel.dismissDriveErrorNotice() },
+                                            modifier = Modifier.defaultMinSize(minHeight = 42.dp).testTag("dismiss_drive_notice_button")
+                                        ) {
+                                            Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = adaptiveDangerText())
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 38.dp).testTag("drive_open_oauth_consent_button"),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Open OAuth Console (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { CloudConsoleNavigator.openDriveApiLibrary(context) },
+                                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 38.dp).testTag("drive_open_api_library_button"),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Enable Drive API", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            } else if (isDriveApiDisabled) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     OutlinedButton(
-                                        onClick = {
-                                            viewModel.reconnectGoogleDrivePermission(context) { intentSender ->
-                                                pendingDriveRestoreIntent = false
-                                                driveConsentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .defaultMinSize(minHeight = 42.dp)
-                                            .testTag("reconnect_google_drive_button"),
-                                        border = BorderStroke(1.2.dp, adaptiveDangerText()),
+                                        onClick = { CloudConsoleNavigator.openDriveApiLibrary(context) },
+                                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 40.dp).testTag("sync_enable_drive_api_console_button"),
+                                        border = BorderStroke(1.dp, adaptiveBrandAccent()),
                                         shape = RoundedCornerShape(10.dp)
                                     ) {
-                                        Icon(Icons.Default.Refresh, contentDescription = null, tint = adaptiveDangerText(), modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "Reconnect Google Account (Drive Permission)",
-                                            fontSize = 11.sp,
-                                            lineHeight = 14.sp,
-                                            maxLines = 2,
-                                            fontWeight = FontWeight.Bold,
-                                            color = adaptiveDangerText()
-                                        )
+                                        Text("Enable Google Drive API (1-Tap Console)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = adaptiveBrandAccent())
                                     }
                                     TextButton(
                                         onClick = { viewModel.dismissDriveErrorNotice() },
-                                        modifier = Modifier.defaultMinSize(minHeight = 42.dp).testTag("dismiss_drive_notice_button")
+                                        modifier = Modifier.defaultMinSize(minHeight = 40.dp).testTag("dismiss_drive_notice_button")
                                     ) {
-                                        Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = adaptiveDangerText())
+                                        Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             } else if (isDriveConsentPending || !lastDriveSyncError.isNullOrBlank()) {
@@ -726,7 +811,7 @@ fun SyncBackupScreen(
                         }
                     }
 
-                    if (!cloudSyncError.isNullOrBlank() || failedSyncCount > 0) {
+                    if (!cloudSyncError.isNullOrBlank() || !cloudVaultError.isNullOrBlank() || failedSyncCount > 0) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -738,7 +823,7 @@ fun SyncBackupScreen(
                                 Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = adaptiveDangerText(), modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = cloudSyncError ?: "Some sync records ($failedSyncCount) failed previously.",
+                                    text = cloudVaultError ?: cloudSyncError ?: "Some sync records ($failedSyncCount) failed previously.",
                                     fontSize = 11.sp,
                                     color = adaptiveDangerText(),
                                     fontWeight = FontWeight.SemiBold,
@@ -802,11 +887,41 @@ fun SyncBackupScreen(
                                         Text("Clear Error", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = adaptiveDangerText())
                                     }
                                 }
+                                if (diag.kind == GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                                            modifier = Modifier.weight(1.3f).defaultMinSize(minHeight = 38.dp).testTag("sync_open_oauth_consent_button"),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Open OAuth Console (PUBLISH APP)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                CloudConsoleNavigator.copyText(
+                                                    context,
+                                                    CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                                    "SHA-1 & Console Info"
+                                                )
+                                            },
+                                            modifier = Modifier.weight(0.7f).defaultMinSize(minHeight = 38.dp).testTag("sync_copy_sha1_button"),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Copy SHA-1", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Primary Google Sign-In & Reconnect Action Buttons
+                    // Primary Google Sign-In & Any-Email Tester Cloud Backup Sign-In
                     if (firebaseUser == null) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
@@ -853,6 +968,118 @@ fun SyncBackupScreen(
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
                                     Text("Open Login Screen", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            // Instant Tester Cloud Backup via Email/Password (Zero 403 Testing Block)
+                            OutlinedButton(
+                                onClick = { showEmailCloudForm = !showEmailCloudForm },
+                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 42.dp).testTag("sync_toggle_email_cloud_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, adaptiveBrandAccent())
+                            ) {
+                                Icon(Icons.Default.Lock, contentDescription = null, tint = adaptiveBrandAccent(), modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (showEmailCloudForm) "Email Cloud Form بند کریں" else "Any Gmail / Email Cloud Backup (بغیر 403 Block)",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = adaptiveBrandAccent()
+                                )
+                            }
+
+                            if (showEmailCloudForm || googleAuthDiagnostic?.kind == GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth().testTag("sync_email_cloud_card"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                    border = BorderStroke(1.dp, adaptiveBrandAccent().copy(alpha = 0.45f))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "☁️ فوری کلاؤڈ بیک اپ (کوئی بھی Gmail / Email — تمام ٹیسٹرز کے لیے)",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = adaptiveBrandAccent()
+                                        )
+                                        Text(
+                                            text = "اگر Google Testing Mode (403) آ رہا ہو تو ہر ٹیسٹر یہاں اپنا Gmail اور Password لکھ کر فوراً Cloud Sync اور Cloud Vault چلا سکتا ہے۔",
+                                            fontSize = 10.5.sp,
+                                            color = adaptiveSecondaryText()
+                                        )
+                                        OutlinedTextField(
+                                            value = emailCloudInput,
+                                            onValueChange = { emailCloudInput = it },
+                                            label = { Text("Gmail / Email Address") },
+                                            placeholder = { Text("tester@gmail.com") },
+                                            leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth().testTag("sync_email_cloud_input")
+                                        )
+                                        OutlinedTextField(
+                                            value = emailCloudPassword,
+                                            onValueChange = { emailCloudPassword = it },
+                                            label = { Text("Password (6+ characters)") },
+                                            leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+                                            trailingIcon = {
+                                                IconButton(onClick = { showEmailCloudPassword = !showEmailCloudPassword }) {
+                                                    Icon(
+                                                        imageVector = if (showEmailCloudPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                        contentDescription = "Toggle password"
+                                                    )
+                                                }
+                                            },
+                                            visualTransformation = if (showEmailCloudPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth().testTag("sync_password_cloud_input")
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Button(
+                                                onClick = {
+                                                    viewModel.signInWithEmailOrRegisterInCloud(
+                                                        email = emailCloudInput,
+                                                        password = emailCloudPassword,
+                                                        createAccount = false
+                                                    )
+                                                },
+                                                enabled = !isGoogleSigningIn,
+                                                colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                                                modifier = Modifier.weight(1f).testTag("sync_email_cloud_signin_btn"),
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Text("Sign In", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    viewModel.signInWithEmailOrRegisterInCloud(
+                                                        email = emailCloudInput,
+                                                        password = emailCloudPassword,
+                                                        createAccount = true
+                                                    )
+                                                },
+                                                enabled = !isGoogleSigningIn,
+                                                modifier = Modifier.weight(1f).testTag("sync_email_cloud_signup_btn"),
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Text("Create Account", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = { viewModel.sendCloudPasswordResetEmail(emailCloudInput) },
+                                            modifier = Modifier.align(Alignment.End).testTag("sync_email_forgot_pwd_btn"),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("Forgot Password?", fontSize = 11.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1038,6 +1265,101 @@ fun SyncBackupScreen(
                             fontSize = 11.sp,
                             color = adaptiveSecondaryText()
                         )
+                    }
+                }
+            }
+        }
+
+        // 1-Tap Google Cloud Console & OAuth Setup Card (for Owner / Testers)
+        item {
+            OutlinedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_console_setup_card"),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, adaptiveBrandAccent().copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showConsoleSetupCard = !showConsoleSetupCard },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "🛠️ 1-Tap Google Cloud Console Setup (Owner / Testers)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = adaptiveBrandAccent()
+                            )
+                            Text(
+                                text = "OAuth Consent Screen (PUBLISH APP)، Drive API Enable اور SHA-1 براہِ راست کھولیں",
+                                fontSize = 11.sp,
+                                color = adaptiveSecondaryText()
+                            )
+                        }
+                        Text(
+                            text = if (showConsoleSetupCard) "Hide ▲" else "Open ▼",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = adaptiveBrandAccent()
+                        )
+                    }
+
+                    if (showConsoleSetupCard) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        Text(
+                            text = "Project: ${CloudConsoleNavigator.resolveProjectId(context)} • آپ صرف براؤزر میں 'PUBLISH APP' یا 'ENABLE' پر کلک کریں؛ ہر یوزر کے لیے Gmail Sign-In اور Google Drive کھل جائے گا۔",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = { CloudConsoleNavigator.openOAuthConsentScreen(context) },
+                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp).testTag("console_open_oauth_consent_btn"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("1. Open OAuth Consent Screen → Click PUBLISH APP", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { CloudConsoleNavigator.openDriveApiLibrary(context) },
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 42.dp).testTag("console_open_drive_api_btn"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("2. Enable Drive API", fontSize = 11.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            }
+                            OutlinedButton(
+                                onClick = { CloudConsoleNavigator.openFirebaseAuthProviders(context) },
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 42.dp).testTag("console_open_firebase_auth_btn"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("3. Auth Providers", fontSize = 11.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                CloudConsoleNavigator.copyText(
+                                    context,
+                                    CloudConsoleNavigator.buildTesterSetupSummary(context),
+                                    "Cloud Setup + SHA-1 Summary"
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 40.dp).testTag("console_copy_summary_btn"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Copy Package Name + SHA-1 + Console Links", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

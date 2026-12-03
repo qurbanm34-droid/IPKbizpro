@@ -440,4 +440,58 @@ class CloudDriveAndAutoSyncTest {
         DeviceRegistrationManager.setFreeLocalModePreferred(context, false)
         assertFalse(DeviceRegistrationManager.isFreeLocalModePreferred(context))
     }
+
+    @Test
+    fun `cloud vault compaction dynamically caps oversized UTF-8 backup JSON under limit`() {
+        val longName = "ممتاز جنرل اسٹور اینڈ کراکری ہول سیل ".repeat(8)
+        val biz = com.example.data.entity.BusinessProfile(
+            id = 1L,
+            name = "IPK Master",
+            businessType = "General Store",
+            syncId = "biz_1"
+        )
+        val manyParties = (1..250).map { idx ->
+            com.example.data.entity.CustomerParty(
+                id = idx.toLong(),
+                businessId = 1L,
+                businessSyncId = "biz_1",
+                name = "Customer #$idx $longName",
+                phone = "0300${idx.toString().padStart(7, '0')}",
+                partyType = com.example.data.entity.CustomerParty.PARTY_TYPE_CUSTOMER,
+                currentBalance = idx * 100.0,
+                syncId = "pty_$idx"
+            )
+        }
+        val manyProducts = (1..250).map { idx ->
+            com.example.data.entity.ProductItem(
+                id = idx.toLong(),
+                businessId = 1L,
+                businessSyncId = "biz_1",
+                name = "Product #$idx $longName",
+                skuCode = "SKU-$idx",
+                purchasePrice = 100.0,
+                salePrice = 130.0,
+                stockQuantity = 10,
+                syncId = "prd_$idx"
+            )
+        }
+        val oversized = BackupContent(
+            exportScope = "ALL_BUSINESSES",
+            businessProfile = biz,
+            allBusinesses = listOf(biz),
+            settings = BusinessSettings(shopName = "IPK Master"),
+            products = manyProducts,
+            parties = manyParties,
+            sales = emptyList(),
+            saleItems = emptyList(),
+            transactions = emptyList(),
+            expenses = emptyList()
+        )
+        val compacted = com.example.data.cloud.CloudSyncRepository.generateCompactedVaultBackupJson(
+            content = oversized,
+            maxUtf8Bytes = 60_000
+        )
+        assertTrue(compacted.toByteArray(Charsets.UTF_8).size <= 60_000)
+        assertTrue(compacted.contains("biz_1"))
+    }
 }

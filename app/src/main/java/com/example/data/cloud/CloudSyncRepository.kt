@@ -149,7 +149,51 @@ class CloudSyncRepository(
                 saleItems = sanitizedContent.saleItems.filter { it.saleId in recentSaleIds3 },
                 transactions = sanitizedContent.transactions.takeLast(120)
             )
-            return BackupManager.generateBackupJson(stage3)
+            val s3Json = BackupManager.generateBackupJson(stage3)
+            if (s3Json.toByteArray(Charsets.UTF_8).size <= maxUtf8Bytes) {
+                return s3Json
+            }
+
+            // Stage 4: Core businesses, parties & products trimmed progressively so snapshot NEVER hits Firestore 1MB cap
+            var stage4 = stage3.copy(
+                sales = emptyList(),
+                saleItems = emptyList(),
+                purchases = emptyList(),
+                saleReturns = emptyList(),
+                purchaseReturns = emptyList(),
+                expenses = emptyList(),
+                diaryEntries = emptyList(),
+                transactions = sanitizedContent.transactions.takeLast(50)
+            )
+            var s4Json = BackupManager.generateBackupJson(stage4)
+            if (s4Json.toByteArray(Charsets.UTF_8).size <= maxUtf8Bytes) {
+                return s4Json
+            }
+
+            var limit = minOf(maxOf(sanitizedContent.products.size, sanitizedContent.parties.size), 400).coerceAtLeast(1)
+            while (limit >= 10) {
+                s4Json = BackupManager.generateBackupJson(
+                    stage4.copy(
+                        transactions = emptyList(),
+                        products = sanitizedContent.products.take(limit),
+                        parties = sanitizedContent.parties.take(limit),
+                        cashBankAccounts = sanitizedContent.cashBankAccounts.take(minOf(limit, 50))
+                    )
+                )
+                if (s4Json.toByteArray(Charsets.UTF_8).size <= maxUtf8Bytes) {
+                    return s4Json
+                }
+                limit /= 2
+            }
+
+            return BackupManager.generateBackupJson(
+                stage4.copy(
+                    transactions = emptyList(),
+                    products = emptyList(),
+                    parties = emptyList(),
+                    cashBankAccounts = emptyList()
+                )
+            )
         }
     }
 
@@ -184,8 +228,19 @@ class CloudSyncRepository(
 
     private var cachedWorkspace: CloudWorkspace? = null
     private var cachedWorkspaceId: String = ""
+    private val workspaceCache = java.util.concurrent.ConcurrentHashMap<String, CloudWorkspace>()
     @Volatile
     private var serverVerifiedWorkspaceId: String = ""
+
+    private fun cacheWorkspace(wsId: String, ws: CloudWorkspace) {
+        cachedWorkspace = ws
+        cachedWorkspaceId = wsId
+        workspaceCache[wsId] = ws
+    }
+
+    private fun getCachedWorkspaceFor(wsId: String): CloudWorkspace? {
+        return workspaceCache[wsId] ?: cachedWorkspace.takeIf { cachedWorkspaceId == wsId }
+    }
 
     private val activeListeners = mutableListOf<ListenerRegistration>()
     private var realtimeHandshakeWatchdogJob: Job? = null
@@ -332,7 +387,17 @@ class CloudSyncRepository(
                     DeviceRegistrationManager.setOriginalAdminGmail(context, email)
                 }
                 val currentAuth = DeviceRegistrationManager.getAuthInfo(context)
-                val existingWsId = currentAuth.ownWorkspaceId.ifBlank { currentAuth.workspaceId }
+                val isCurrentlySecondary = (currentAuth.deviceRole == DeviceAuthInfo.ROLE_SECONDARY)
+                fun persistOwnWs(id: String) {
+                    if (isCurrentlySecondary) {
+                        DeviceRegistrationManager.setOwnWorkspaceId(context, id)
+                    } else {
+                        DeviceRegistrationManager.setWorkspaceId(context, id)
+                    }
+                }
+                val existingWsId = currentAuth.ownWorkspaceId.ifBlank {
+                    if (currentAuth.isPrimaryAdmin) currentAuth.workspaceId else ""
+                }
                 if (existingWsId.isNotBlank()) {
                     var serverReadSucceeded = false
                     val snap = try {
@@ -348,10 +413,9 @@ class CloudSyncRepository(
                         if (snapOwnerUid == user.uid) {
                             val ws = snap.toObject(CloudWorkspace::class.java)
                             if (ws != null) {
-                                cachedWorkspace = ws
-                                cachedWorkspaceId = existingWsId
+                                cacheWorkspace(existingWsId, ws)
                                 serverVerifiedWorkspaceId = existingWsId
-                                DeviceRegistrationManager.setWorkspaceId(context, existingWsId)
+                                persistOwnWs(existingWsId)
                                 withTimeoutOrNull(4_000L) {
                                     try {
                                         upsertPhoneDirectory(phone, existingWsId, user.uid, businessName, ownerName)
@@ -371,7 +435,7 @@ class CloudSyncRepository(
                                 _syncError.value = null
                                 return@withNetworkTimeout Result.success(existingWsId)
                             }
-                        } else if (!user.email.isNullOrBlank() && snapOwnerEmail.equals(user.email, ignoreCase = true)) {
+                        } else if (!isCurrentlySecondary && !user.email.isNullOrBlank() && snapOwnerEmail.equals(user.email, ignoreCase = true)) {
                             val recoveredId = withTimeoutOrNull(5_000L) {
                                 findWorkspaceForRecovery(user, phone).getOrNull()
                             }
@@ -387,7 +451,7 @@ class CloudSyncRepository(
                         if (restOwnerUid == user.uid) {
                             serverVerifiedWorkspaceId = existingWsId
                             cachedWorkspaceId = existingWsId
-                            DeviceRegistrationManager.setWorkspaceId(context, existingWsId)
+                            persistOwnWs(existingWsId)
                             _syncError.value = null
                             return@withNetworkTimeout Result.success(existingWsId)
                         }
@@ -405,15 +469,17 @@ class CloudSyncRepository(
                         null
                     }
                 }
-                val ownedDoc = existingQuery?.documents?.firstOrNull { it.getString("ownerUid") == user.uid }
+                val ownedDoc = existingQuery?.documents?.firstOrNull {
+                    it.getString("ownerUid") == user.uid &&
+                        (!isCurrentlySecondary || it.id != currentAuth.workspaceId)
+                }
                 if (ownedDoc != null) {
                     val wsId = ownedDoc.id
                     val ws = ownedDoc.toObject(CloudWorkspace::class.java)
                     if (ws != null) {
-                        cachedWorkspace = ws
-                        cachedWorkspaceId = wsId
+                        cacheWorkspace(wsId, ws)
                         serverVerifiedWorkspaceId = wsId
-                        DeviceRegistrationManager.setWorkspaceId(context, wsId)
+                        persistOwnWs(wsId)
                         withTimeoutOrNull(4_000L) {
                             try {
                                 upsertPhoneDirectory(phone.ifBlank { ws.ownerPhone }, wsId, user.uid, businessName.ifBlank { ws.businessName }, ownerName.ifBlank { ws.ownerName })
@@ -437,7 +503,7 @@ class CloudSyncRepository(
 
                 // Also check by verified ownerEmail before creating a new workspace (reinstall protection)
                 val normalizedEmail = (user.email ?: "").trim().lowercase()
-                if (normalizedEmail.isNotBlank() && existingWsId.isBlank()) {
+                if (!isCurrentlySecondary && normalizedEmail.isNotBlank() && existingWsId.isBlank()) {
                     val recoveredId = withTimeoutOrNull(4_500L) {
                         findWorkspaceForRecovery(user, phone).getOrNull()
                     }
@@ -507,10 +573,9 @@ class CloudSyncRepository(
                     forceUpdate = true,
                     updateMessage = "برائے مہربانی ایپ کا تازہ ترین ورژن انسٹال کریں۔"
                 )
-                cachedWorkspace = createdWs
-                cachedWorkspaceId = newWsId
+                cacheWorkspace(newWsId, createdWs)
                 serverVerifiedWorkspaceId = newWsId
-                DeviceRegistrationManager.setWorkspaceId(context, newWsId)
+                persistOwnWs(newWsId)
 
                 withTimeoutOrNull(4_000L) {
                     try {
@@ -1289,9 +1354,13 @@ class CloudSyncRepository(
                 }
 
                 val preAuth = DeviceRegistrationManager.getAuthInfo(context)
-                if (preAuth.isPrimaryAdmin && (preAuth.ownWorkspaceId == wsId || preAuth.workspaceId == wsId)) {
+                if (DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                        currentAuth = preAuth,
+                        targetWorkspaceId = wsId
+                    )
+                ) {
                     return@withNetworkTimeout Result.failure(
-                        IllegalStateException("Self-pairing blocked: یہ ڈیوائس پہلے سے اس کاروبار کا Main Admin ہے۔")
+                        IllegalStateException("Self-pairing blocked: آپ اپنے ہی کاروبار کو 2nd device کے طور پر لنک نہیں کر سکتے۔")
                     )
                 }
 
@@ -1317,7 +1386,12 @@ class CloudSyncRepository(
                         }
                     }
                     val preAdminDevId = preWsSnap.getString("adminDeviceId").orEmpty().trim()
-                    if (preAdminDevId.isNotBlank() && preAdminDevId == preAuth.deviceId.trim()) {
+                    if (DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                            currentAuth = preAuth,
+                            targetWorkspaceId = wsId,
+                            targetAdminDeviceId = preAdminDevId
+                        )
+                    ) {
                         return@withNetworkTimeout Result.failure(
                             IllegalStateException("Self-pairing blocked: آپ اپنے ہی Main Admin ڈیوائس پر 2nd device کوڈ استعمال نہیں کر سکتے۔")
                         )
@@ -1341,6 +1415,17 @@ class CloudSyncRepository(
                     )
                     withNetworkTimeout(6_500L) {
                         batch.commit().await()
+                    }
+                }
+
+                // Protect Device B's own Main Businesses BEFORE converting active role / importing Device A's profile
+                if (preAuth.isPrimaryAdmin || preAuth.hasOwnMainAccount) {
+                    val ownDevId = preAuth.ownDeviceId.ifBlank { preAuth.deviceId }
+                    if (ownDevId.isNotBlank()) {
+                        localRepository.stampOwnBusinessesWithDeviceId(
+                            ownDeviceId = ownDevId,
+                            excludedSyncIds = preAuth.linkedBusinessSyncIds
+                        )
                     }
                 }
 
@@ -1449,8 +1534,13 @@ class CloudSyncRepository(
                 val cleanDevName = deviceName.trim().ifBlank { "Counter Phone" }
                 val cleanDevId = sanitizeFirestoreId(deviceId, "dev")
                 val localAuth = DeviceRegistrationManager.getAuthInfo(context)
-                if ((localAuth.isPrimaryAdmin && (dirEntry.workspaceId == localAuth.ownWorkspaceId || dirEntry.workspaceId == localAuth.workspaceId)) ||
-                    (dirEntry.ownerUid == requesterUser.uid && cleanDevId == localAuth.deviceId.trim())
+                val ownPhoneCheck = if (localAuth.isPrimaryAdmin) localAuth.phoneNumber else ""
+                if (DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                        currentAuth = localAuth,
+                        targetWorkspaceId = dirEntry.workspaceId,
+                        targetPhoneNumber = adminPhone,
+                        ownActivePhoneFallback = ownPhoneCheck
+                    ) || (dirEntry.ownerUid == requesterUser.uid && cleanDevId == localAuth.deviceId.trim())
                 ) {
                     return@withNetworkTimeout Result.failure(
                         IllegalStateException("Self-pairing blocked: آپ اپنے ہی Main Admin اکاؤنٹ کو لنک درخواست نہیں بھیج سکتے۔")
@@ -1503,7 +1593,8 @@ class CloudSyncRepository(
         request: PairingRequest,
         adminUid: String,
         businessName: String,
-        grantedPermission: String
+        grantedPermission: String,
+        businessSyncId: String = ""
     ): Result<String> {
         return try {
             withNetworkTimeout(10_000L) {
@@ -1524,6 +1615,7 @@ class CloudSyncRepository(
                         "workspaceId" to sanitizeFirestoreId(request.workspaceId, "ws"),
                         "adminUid" to adminUid,
                         "businessName" to businessName.trim().ifBlank { "IPK Bizpro Store" }.take(150),
+                        "businessSyncId" to businessSyncId.trim().take(120),
                         "grantedPermission" to safePerm,
                         "mode" to "OTP",
                         "used" to false,
@@ -1639,7 +1731,10 @@ class CloudSyncRepository(
             )
 
             // Also update workspace.memberRoles (and restoreUids/permanentDeleteUids if downgraded to READ_ONLY) so firestore.rules enforces immediately
-            val ws = cachedWorkspace
+            val ws = getCachedWorkspaceFor(workspaceId) ?: try {
+                firestore.collection("workspaces").document(workspaceId).get().await()
+                    .toObject(CloudWorkspace::class.java)?.also { cacheWorkspace(workspaceId, it) }
+            } catch (_: Exception) { null }
             if (device.ownerUid.isNotBlank() && ws != null && device.ownerUid != ws.ownerUid) {
                 val wsRef = firestore.collection("workspaces").document(workspaceId)
                 val updatedRoles = ws.memberRoles.toMutableMap()
@@ -1657,9 +1752,9 @@ class CloudSyncRepository(
                 batch.update(wsRef, wsUpdates)
             }
             batch.commit().await()
-            DeviceRegistrationManager.updateLinkedDevicePermission(context, device.deviceId, safePerm)
+            DeviceRegistrationManager.updateLinkedDevicePermission(context, device.deviceId, safePerm, workspaceId)
             if (safePerm == DeviceAuthInfo.PERMISSION_READ_ONLY) {
-                DeviceRegistrationManager.updateLinkedDevicePermanentDeletePermission(context, device.deviceId, false)
+                DeviceRegistrationManager.updateLinkedDevicePermanentDeletePermission(context, device.deviceId, false, workspaceId)
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1687,7 +1782,10 @@ class CloudSyncRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            val ws = cachedWorkspace
+            val ws = getCachedWorkspaceFor(workspaceId) ?: try {
+                firestore.collection("workspaces").document(workspaceId).get().await()
+                    .toObject(CloudWorkspace::class.java)?.also { cacheWorkspace(workspaceId, it) }
+            } catch (_: Exception) { null }
             if (device.ownerUid.isNotBlank() && ws != null && device.ownerUid != ws.ownerUid) {
                 val wsRef = firestore.collection("workspaces").document(workspaceId)
                 val currentRestoreUids = ws.restoreUids.toMutableSet()
@@ -1718,7 +1816,7 @@ class CloudSyncRepository(
                 )
             }
             batch.commit().await()
-            DeviceRegistrationManager.updateLinkedDeviceRestorePermission(context, device.deviceId, effectiveCanRestore)
+            DeviceRegistrationManager.updateLinkedDeviceRestorePermission(context, device.deviceId, effectiveCanRestore, workspaceId)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1745,7 +1843,10 @@ class CloudSyncRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            val ws = cachedWorkspace
+            val ws = getCachedWorkspaceFor(workspaceId) ?: try {
+                firestore.collection("workspaces").document(workspaceId).get().await()
+                    .toObject(CloudWorkspace::class.java)?.also { cacheWorkspace(workspaceId, it) }
+            } catch (_: Exception) { null }
             if (device.ownerUid.isNotBlank() && ws != null && device.ownerUid != ws.ownerUid) {
                 val wsRef = firestore.collection("workspaces").document(workspaceId)
                 val currentPermDeleteUids = ws.permanentDeleteUids.toMutableSet()
@@ -1775,7 +1876,7 @@ class CloudSyncRepository(
                 )
             }
             batch.commit().await()
-            DeviceRegistrationManager.updateLinkedDevicePermanentDeletePermission(context, device.deviceId, effectiveCanDelete)
+            DeviceRegistrationManager.updateLinkedDevicePermanentDeletePermission(context, device.deviceId, effectiveCanDelete, workspaceId)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1816,7 +1917,7 @@ class CloudSyncRepository(
                     ).await()
                 }
             }
-            DeviceRegistrationManager.removeLinkedDevice(context, device.deviceId)
+            DeviceRegistrationManager.removeLinkedDevice(context, device.deviceId, workspaceId)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1974,21 +2075,38 @@ class CloudSyncRepository(
                 return Result.success(prefs.getString("vault_backup_id", "master_latest") ?: "master_latest")
             }
 
+            val currentUser = try { Firebase.auth.currentUser } catch (_: Exception) { null }
             var effectiveWsId = workspaceId
             var wsRef = firestore.collection("workspaces").document(effectiveWsId)
             val cached = cachedWorkspace
             var ws = if (cached != null && cachedWorkspaceId == effectiveWsId && cached.memberUids.contains(currentUid)) {
                 cached
             } else {
-                try {
+                val sdkWs = try {
                     retryTransientOp { wsRef.get(Source.SERVER).await().toObject(CloudWorkspace::class.java) }
                 } catch (_: Exception) {
-                    retryTransientOp { wsRef.get().await().toObject(CloudWorkspace::class.java) }
+                    try {
+                        retryTransientOp { wsRef.get().await().toObject(CloudWorkspace::class.java) }
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
+                if (sdkWs != null) {
+                    sdkWs
+                } else if (currentUser != null) {
+                    val restMeta = FirestoreInviteRestHelper.getWorkspaceMetaViaRest(context, currentUser, effectiveWsId).getOrNull()
+                    if (restMeta != null && restMeta.ownerUid.isNotBlank()) {
+                        CloudWorkspace(
+                            ownerUid = restMeta.ownerUid,
+                            ownerEmail = restMeta.ownerEmail,
+                            memberUids = restMeta.memberUids,
+                            memberRoles = restMeta.memberRoles
+                        )
+                    } else null
+                } else null
             }
 
             // Reclaim/heal workspace ownership or membership if Admin reinstalled or switched UID with same verified Gmail
-            val currentUser = try { Firebase.auth.currentUser } catch (_: Exception) { null }
             if (ws != null && currentUser != null && currentUser.uid == currentUid &&
                 ws.ownerUid != currentUid &&
                 !ws.ownerEmail.isNullOrBlank() &&
@@ -2036,16 +2154,23 @@ class CloudSyncRepository(
             }
             val roleType = if (isAdminBackup) "MASTER" else "LINKED_SAVE_ONLY"
             val now = System.currentTimeMillis()
+            val safeDevId = sanitizeFirestoreId(auth.deviceId, "dev")
+            val safeDevName = truncateUtf8(auth.deviceName.ifBlank { "Device" }, 120)
+            val safeEmail = truncateUtf8(
+                (auth.registeredGmail.ifBlank { currentUser?.email.orEmpty() }).trim().lowercase(),
+                200
+            )
+            val safeHash = fingerprint.take(128)
 
             val data = mapOf(
                 "workspaceId" to effectiveWsId,
                 "adminUid" to adminUid,
                 "memberUids" to memberUids,
-                "deviceId" to sanitizeFirestoreId(auth.deviceId, "dev"),
-                "deviceName" to truncateUtf8(auth.deviceName.ifBlank { "Device" }, 120),
-                "ownerEmail" to truncateUtf8(auth.registeredGmail.trim().lowercase(), 200),
+                "deviceId" to safeDevId,
+                "deviceName" to safeDevName,
+                "ownerEmail" to safeEmail,
                 "roleType" to roleType,
-                "contentHash" to fingerprint.take(128),
+                "contentHash" to safeHash,
                 "payloadJson" to json,
                 "updatedAtMillis" to now,
                 "createdAt" to FieldValue.serverTimestamp(),
@@ -2080,8 +2205,51 @@ class CloudSyncRepository(
                     } else {
                         throw pe
                     }
+                } else if (currentUser != null && CloudSyncErrorClassifier.isRetryableException(pe)) {
+                    Log.w(TAG, "uploadCloudVaultBackup SDK transient error (${pe.code}), falling back to Firestore REST")
+                    val restUp = FirestoreInviteRestHelper.uploadCloudVaultViaRest(
+                        context = context,
+                        user = currentUser,
+                        workspaceId = effectiveWsId,
+                        backupDocId = backupDocId,
+                        adminUid = adminUid,
+                        memberUids = memberUids,
+                        deviceId = safeDevId,
+                        deviceName = safeDevName,
+                        ownerEmail = safeEmail,
+                        roleType = roleType,
+                        contentHash = safeHash,
+                        payloadJson = json,
+                        updatedAtMillis = now
+                    )
+                    if (restUp.isFailure) throw (restUp.exceptionOrNull() ?: pe)
                 } else {
                     throw pe
+                }
+            } catch (sdkErr: Exception) {
+                if (sdkErr is CancellationException) throw sdkErr
+                if (currentUser != null) {
+                    Log.w(TAG, "uploadCloudVaultBackup SDK stalled/failed (${sdkErr.message}), falling back to Firestore REST")
+                    val restUp = FirestoreInviteRestHelper.uploadCloudVaultViaRest(
+                        context = context,
+                        user = currentUser,
+                        workspaceId = effectiveWsId,
+                        backupDocId = backupDocId,
+                        adminUid = adminUid,
+                        memberUids = memberUids,
+                        deviceId = safeDevId,
+                        deviceName = safeDevName,
+                        ownerEmail = safeEmail,
+                        roleType = roleType,
+                        contentHash = safeHash,
+                        payloadJson = json,
+                        updatedAtMillis = now
+                    )
+                    if (restUp.isFailure) {
+                        throw (restUp.exceptionOrNull() ?: sdkErr)
+                    }
+                } else {
+                    throw sdkErr
                 }
             }
             prefs.edit()
@@ -2149,9 +2317,12 @@ class CloudSyncRepository(
         if (workspaceId.isBlank() || currentUid.isBlank()) return false
         val wsRef = firestore.collection("workspaces").document(workspaceId)
         val authInfo = DeviceRegistrationManager.getAuthInfo(context)
-        val currentDevId = authInfo.deviceId
-        val isSecondaryDevice = !authInfo.isPrimaryAdmin
-        val isLocalPrimaryAdmin = authInfo.isPrimaryAdmin
+        val isOwnWs = (authInfo.ownWorkspaceId.isNotBlank() && workspaceId == authInfo.ownWorkspaceId) ||
+            (authInfo.isPrimaryAdmin && authInfo.ownWorkspaceId.isBlank() && workspaceId == authInfo.workspaceId)
+        val currentDevId = if (isOwnWs) authInfo.ownDeviceId.ifBlank { authInfo.deviceId } else authInfo.deviceId
+        val isSecondaryDevice = !isOwnWs
+        val isLocalPrimaryAdmin = isOwnWs
+        val protectedOwnDevId = if (isOwnWs) "" else authInfo.ownDeviceId.trim()
         var anyPulled = false
 
         suspend fun fetchCol(colName: String, onDocs: suspend (List<DocumentSnapshot>) -> Unit) {
@@ -2180,7 +2351,26 @@ class CloudSyncRepository(
             }
         }
         fetchCol("businesses") { docs ->
-            docs.forEach { d -> CloudMapper.docToBusiness(d)?.let { localRepository.upsertBusinessFromCloud(it, currentDevId, isSecondaryDevice, isLocalPrimaryAdmin) } }
+            val wsOwner = getCachedWorkspaceFor(workspaceId)?.ownerName.orEmpty()
+            docs.forEach { d ->
+                CloudMapper.docToBusiness(d)?.let { biz ->
+                    localRepository.upsertBusinessFromCloud(
+                        cloud = biz,
+                        currentDeviceId = currentDevId,
+                        isSecondaryDevice = isSecondaryDevice,
+                        isLocalPrimaryAdmin = isLocalPrimaryAdmin,
+                        protectedOwnDeviceId = protectedOwnDevId
+                    )
+                    if (!isOwnWs && (protectedOwnDevId.isBlank() || biz.createdByDeviceId.trim() != protectedOwnDevId)) {
+                        DeviceRegistrationManager.recordLinkedBusinessWorkspace(
+                            context = context,
+                            businessSyncId = biz.syncId,
+                            workspaceId = workspaceId,
+                            ownerName = wsOwner
+                        )
+                    }
+                }
+            }
             localRepository.reconcileSyncRelationships()
         }
         fetchCol("products") { docs ->
@@ -2252,15 +2442,35 @@ class CloudSyncRepository(
             }
             val ws = wsSnap.toObject(CloudWorkspace::class.java)
             if (ws != null) {
-                cachedWorkspace = ws
-                cachedWorkspaceId = workspaceId
+                cacheWorkspace(workspaceId, ws)
             }
+            val authInfo = DeviceRegistrationManager.getAuthInfo(context)
+            val isOwnWs = (authInfo.ownWorkspaceId.isNotBlank() && workspaceId == authInfo.ownWorkspaceId)
+            val protectedOwnDevId = if (isOwnWs) "" else authInfo.ownDeviceId.trim()
             val backupRes = downloadLatestCloudVaultBackup(workspaceId)
             val pair = backupRes.getOrNull()
             if (pair != null) {
                 val parsed = BackupManager.parseBackupJson(pair.second)
                 if (parsed != null) {
-                    localRepository.restoreFromBackup(parsed, clearExisting = false)
+                    localRepository.restoreFromBackup(
+                        content = parsed,
+                        clearExisting = false,
+                        protectedOwnDeviceId = protectedOwnDevId
+                    )
+                    if (!isOwnWs) {
+                        val wsOwner = ws?.ownerName.orEmpty()
+                        val pulledBusinesses = (listOfNotNull(parsed.businessProfile) + parsed.allBusinesses).distinctBy { it.syncId }
+                        pulledBusinesses.forEach { b ->
+                            if (b.syncId.isNotBlank() && (protectedOwnDevId.isBlank() || b.createdByDeviceId.trim() != protectedOwnDevId)) {
+                                DeviceRegistrationManager.recordLinkedBusinessWorkspace(
+                                    context = context,
+                                    businessSyncId = b.syncId,
+                                    workspaceId = workspaceId,
+                                    ownerName = wsOwner
+                                )
+                            }
+                        }
+                    }
                 }
             }
             pullAllWorkspaceCollections(workspaceId, currentUid)
@@ -2280,12 +2490,12 @@ class CloudSyncRepository(
         content: BackupContent
     ): Result<String> {
         val currentUser = Firebase.auth.currentUser
-            ?: return Result.failure(IllegalStateException("Google Sign-In required for Escrow sync"))
+            ?: return Result.failure(IllegalStateException("Cloud Sign-In required for Escrow sync"))
         val normEmail = com.example.util.EscrowVaultHelper.normalizeGmail(
             ownerGmail.ifBlank { currentUser.email.orEmpty() }
         )
         if (!com.example.util.EscrowVaultHelper.isValidGmail(normEmail)) {
-            return Result.failure(IllegalStateException("Valid Gmail required for Escrow Vault"))
+            return Result.failure(IllegalStateException("Valid Email / Gmail required for Escrow Vault"))
         }
         return try {
             val vaultKey = com.example.util.EscrowVaultHelper.deriveVaultKey(normEmail)
@@ -2293,18 +2503,40 @@ class CloudSyncRepository(
             if (json.toByteArray(Charsets.UTF_8).size > 940_000) {
                 return Result.failure(IllegalStateException("Escrow snapshot cap exceeded; table sync remains active"))
             }
+            val safeEmail = truncateUtf8(normEmail, 200)
+            val safeWsId = sanitizeFirestoreId(workspaceId.ifBlank { "ws_${currentUser.uid.take(12)}" }, "ws")
+            val safeBizName = truncateUtf8(businessName.trim().ifBlank { "IPKbizpro" }, 150)
+            val now = System.currentTimeMillis()
             val payload = mapOf(
                 "ownerUid" to currentUser.uid,
-                "ownerEmail" to truncateUtf8(normEmail, 200),
-                "workspaceId" to sanitizeFirestoreId(workspaceId.ifBlank { "ws_${currentUser.uid.take(12)}" }, "ws"),
-                "businessName" to truncateUtf8(businessName.trim().ifBlank { "IPKbizpro" }, 150),
+                "ownerEmail" to safeEmail,
+                "workspaceId" to safeWsId,
+                "businessName" to safeBizName,
                 "snapshotJson" to json,
-                "updatedAtMillis" to System.currentTimeMillis(),
+                "updatedAtMillis" to now,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            withNetworkTimeout(9_500L) {
-                firestore.collection("recovery_vault").document(vaultKey).set(payload).await()
+            try {
+                withNetworkTimeout(9_500L) {
+                    firestore.collection("recovery_vault").document(vaultKey).set(payload).await()
+                }
+            } catch (sdkErr: Exception) {
+                if (sdkErr is CancellationException) throw sdkErr
+                Log.w(TAG, "uploadEscrowRecoveryVault SDK stalled/failed (${sdkErr.message}), falling back to Firestore REST")
+                val restRes = FirestoreInviteRestHelper.uploadEscrowVaultViaRest(
+                    context = context,
+                    user = currentUser,
+                    vaultKey = vaultKey,
+                    ownerEmail = safeEmail,
+                    workspaceId = safeWsId,
+                    businessName = safeBizName,
+                    snapshotJson = json,
+                    updatedAtMillis = now
+                )
+                if (restRes.isFailure) {
+                    throw (restRes.exceptionOrNull() ?: sdkErr)
+                }
             }
             Result.success(vaultKey)
         } catch (e: CancellationException) {
@@ -2353,12 +2585,17 @@ class CloudSyncRepository(
         onIncomingPairingRequests: (List<PairingRequest>) -> Unit,
         onDevicesUpdated: (List<LinkedDeviceInfo>) -> Unit,
         onCurrentPermissionChanged: (String) -> Unit,
-        onUpdatePolicyReceived: (AppUpdatePolicy) -> Unit = {}
+        onUpdatePolicyReceived: (AppUpdatePolicy) -> Unit = {},
+        ownWorkspaceId: String = "",
+        onDevicesUpdatedForWorkspace: ((String, List<LinkedDeviceInfo>) -> Unit)? = null
     ) {
         stopAllListeners()
-        if (workspaceId.isBlank()) return
+        val cleanOwnWs = ownWorkspaceId.trim()
+        if (workspaceId.isBlank() && cleanOwnWs.isBlank()) return
         _syncState.value = CloudSyncState.SYNCING
-        cachedWorkspaceId = workspaceId
+        if (workspaceId.isNotBlank()) {
+            cachedWorkspaceId = workspaceId
+        }
         realtimeHandshakeWatchdogJob = scope.launch(Dispatchers.IO) {
             delay(8_500L)
             if (_syncState.value == CloudSyncState.SYNCING) {
@@ -2368,265 +2605,301 @@ class CloudSyncRepository(
 
         val currentUid = user.uid
         val authInfo = DeviceRegistrationManager.getAuthInfo(context)
-        val wsRef = firestore.collection("workspaces").document(workspaceId)
 
-        // 1. Listen to Workspace header (tracks new members, permission roles, and App Force-Update Policy)
-        activeListeners += wsRef.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
-            if (err != null) {
-                Log.e(TAG, "Workspace listener error: ${err.message}")
-                if (err.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE) {
-                    _syncState.value = CloudSyncState.OFFLINE
-                } else {
-                    _syncState.value = CloudSyncState.FAILED
-                    _syncError.value = err.localizedMessage ?: "Cloud listener error"
-                }
-                return@addSnapshotListener
-            }
-            if (snap != null && snap.exists()) {
-                val ws = snap.toObject(CloudWorkspace::class.java)
-                if (ws != null) {
-                    val prevMembers = cachedWorkspace?.memberUids ?: emptyList()
-                    cachedWorkspace = ws
-                    if (ws.ownerEmail.isNotBlank()) {
-                        DeviceRegistrationManager.setOriginalAdminGmail(context, ws.ownerEmail)
+        fun attachWorkspaceListeners(targetWsId: String, isOwnWs: Boolean) {
+            val wsRef = firestore.collection("workspaces").document(targetWsId)
+
+            // 1. Listen to Workspace header (tracks new members, permission roles, and App Force-Update Policy)
+            activeListeners += wsRef.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+                if (err != null) {
+                    Log.e(TAG, "Workspace listener ($targetWsId) error: ${err.message}")
+                    if (err.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE) {
+                        _syncState.value = CloudSyncState.OFFLINE
+                    } else {
+                        _syncState.value = CloudSyncState.FAILED
+                        _syncError.value = err.localizedMessage ?: "Cloud listener error"
                     }
+                    return@addSnapshotListener
+                }
+                if (snap != null && snap.exists()) {
+                    val ws = snap.toObject(CloudWorkspace::class.java)
+                    if (ws != null) {
+                        val prevMembers = getCachedWorkspaceFor(targetWsId)?.memberUids ?: emptyList()
+                        cacheWorkspace(targetWsId, ws)
+                        if (!isOwnWs && ws.ownerEmail.isNotBlank()) {
+                            DeviceRegistrationManager.setOriginalAdminGmail(context, ws.ownerEmail)
+                        }
 
-                    // Enforce or auto-publish mandatory App Update Policy across all workspace devices
-                    if (ws.ownerUid == currentUid && BuildConfig.VERSION_CODE > ws.minRequiredVersionCode) {
-                        scope.launch(Dispatchers.IO) {
-                            publishWorkspaceUpdatePolicy(
-                                workspaceId = workspaceId,
-                                minRequiredVersionCode = BuildConfig.VERSION_CODE,
-                                latestVersionCode = BuildConfig.VERSION_CODE,
-                                latestVersionName = BuildConfig.VERSION_NAME,
-                                forceUpdate = true,
-                                updateMessage = ws.updateMessage.ifBlank { "برائے مہربانی ایپ کا نیا ورژن (v${BuildConfig.VERSION_NAME}) اپڈیٹ کریں۔" },
-                                downloadUrl = ws.updateDownloadUrl
+                        // Enforce or auto-publish mandatory App Update Policy across all workspace devices
+                        if (ws.ownerUid == currentUid && BuildConfig.VERSION_CODE > ws.minRequiredVersionCode) {
+                            scope.launch(Dispatchers.IO) {
+                                publishWorkspaceUpdatePolicy(
+                                    workspaceId = targetWsId,
+                                    minRequiredVersionCode = BuildConfig.VERSION_CODE,
+                                    latestVersionCode = BuildConfig.VERSION_CODE,
+                                    latestVersionName = BuildConfig.VERSION_NAME,
+                                    forceUpdate = true,
+                                    updateMessage = ws.updateMessage.ifBlank { "برائے مہربانی ایپ کا نیا ورژن (v${BuildConfig.VERSION_NAME}) اپڈیٹ کریں۔" },
+                                    downloadUrl = ws.updateDownloadUrl
+                                )
+                            }
+                        } else if (!isOwnWs && (ws.minRequiredVersionCode > 1 || ws.forceUpdate)) {
+                            val effective = AppUpdateManager.recordRemotePolicy(
+                                context = context,
+                                installedVersionCode = BuildConfig.VERSION_CODE,
+                                remotePolicy = AppUpdatePolicy(
+                                    minRequiredVersionCode = ws.minRequiredVersionCode,
+                                    latestVersionCode = maxOf(ws.latestVersionCode, ws.minRequiredVersionCode),
+                                    latestVersionName = ws.latestVersionName.ifBlank { BuildConfig.VERSION_NAME },
+                                    forceUpdate = ws.forceUpdate,
+                                    updateMessage = ws.updateMessage,
+                                    downloadUrl = ws.updateDownloadUrl,
+                                    updatedAtMillis = System.currentTimeMillis()
+                                )
+                            )
+                            onUpdatePolicyReceived(effective)
+                        }
+
+                        // If admin sees new/unpropagated members (even joined while Admin was offline), propagate historical records
+                        if (isOwnWs && ws.ownerUid == currentUid && ws.memberUids.isNotEmpty()) {
+                            val memberHash = ws.memberUids.sorted().joinToString(",")
+                            val prevPropHash = syncPrefs.getString("propagated_members_$targetWsId", "") ?: ""
+                            if (ws.memberUids.size > prevMembers.size || memberHash != prevPropHash) {
+                                scope.launch(Dispatchers.IO) {
+                                    val ok = propagateMemberUids(targetWsId, currentUid, ws.memberUids)
+                                    if (ok) {
+                                        syncPrefs.edit().putString("propagated_members_$targetWsId", memberHash).apply()
+                                    }
+                                }
+                            }
+                        }
+                        // If non-admin on linked workspace, reflect workspace role updates
+                        if (!isOwnWs && ws.ownerUid != currentUid) {
+                            val roleInWs = ws.memberRoles[currentUid]
+                            if (roleInWs == DeviceAuthInfo.PERMISSION_READ_ONLY || roleInWs == DeviceAuthInfo.PERMISSION_READ_WRITE) {
+                                DeviceRegistrationManager.updateCurrentDevicePermission(context, roleInWs)
+                                onCurrentPermissionChanged(roleInWs)
+                            }
+                        }
+                        if (!snap.metadata.isFromCache) {
+                            _syncState.value = CloudSyncState.SYNCED
+                            _syncError.value = null
+                            recordLastSyncSuccess()
+                        }
+                    }
+                }
+            }
+
+            val devIdForWs = if (isOwnWs) authInfo.ownDeviceId.ifBlank { authInfo.deviceId } else authInfo.deviceId
+
+            // 2. Listen to Linked Devices subcollection
+            activeListeners += wsRef.collection("devices")
+                .whereArrayContains("memberUids", currentUid)
+                .addSnapshotListener { snap, err ->
+                    if (err != null) {
+                        Log.w(TAG, "Devices listener ($targetWsId) error: ${err.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snap != null) {
+                        val devList = snap.documents.mapNotNull { d ->
+                            val cDev = d.toObject(CloudWorkspaceDevice::class.java) ?: return@mapNotNull null
+                            LinkedDeviceInfo(
+                                deviceId = cDev.deviceId,
+                                deviceName = cDev.deviceName,
+                                deviceRole = if (cDev.deviceRole == DeviceAuthInfo.ROLE_PRIMARY) {
+                                    "Admin / Master Device"
+                                } else if (cDev.permissionMode == DeviceAuthInfo.PERMISSION_READ_ONLY) {
+                                    "Viewer (Read-Only)"
+                                } else {
+                                    "Counter Staff (Full Control)"
+                                },
+                                phoneNumber = cDev.phoneNumber,
+                                linkedAt = cDev.linkedAtMillis,
+                                lastActive = cDev.lastActiveAtMillis,
+                                isCurrentDevice = (cDev.deviceId == devIdForWs || cDev.deviceId == authInfo.deviceId),
+                                model = cDev.model,
+                                permissionMode = cDev.permissionMode,
+                                ownerUid = cDev.ownerUid,
+                                active = cDev.active,
+                                userName = cDev.userName,
+                                userGmail = cDev.userGmail,
+                                canRestoreDeleted = cDev.canRestoreDeleted || (cDev.deviceRole == DeviceAuthInfo.ROLE_PRIMARY),
+                                canPermanentDelete = cDev.canPermanentDelete || (cDev.deviceRole == DeviceAuthInfo.ROLE_PRIMARY)
                             )
                         }
-                    } else if (ws.minRequiredVersionCode > 1 || ws.forceUpdate) {
-                        val effective = AppUpdateManager.recordRemotePolicy(
-                            context = context,
-                            installedVersionCode = BuildConfig.VERSION_CODE,
-                            remotePolicy = AppUpdatePolicy(
-                                minRequiredVersionCode = ws.minRequiredVersionCode,
-                                latestVersionCode = maxOf(ws.latestVersionCode, ws.minRequiredVersionCode),
-                                latestVersionName = ws.latestVersionName.ifBlank { BuildConfig.VERSION_NAME },
-                                forceUpdate = ws.forceUpdate,
-                                updateMessage = ws.updateMessage,
-                                downloadUrl = ws.updateDownloadUrl,
-                                updatedAtMillis = System.currentTimeMillis()
-                            )
-                        )
-                        onUpdatePolicyReceived(effective)
-                    }
+                        DeviceRegistrationManager.saveLinkedDevicesForWorkspace(context, targetWsId, devList)
+                        onDevicesUpdatedForWorkspace?.invoke(targetWsId, devList)
+                        if (targetWsId == workspaceId) {
+                            onDevicesUpdated(devList)
+                        }
 
-                    // If admin sees new/unpropagated members (even joined while Admin was offline), propagate historical records
-                    if (ws.ownerUid == currentUid && ws.memberUids.isNotEmpty()) {
-                        val memberHash = ws.memberUids.sorted().joinToString(",")
-                        val prevPropHash = syncPrefs.getString("propagated_members_$workspaceId", "") ?: ""
-                        if (ws.memberUids.size > prevMembers.size || memberHash != prevPropHash) {
+                        // Track exact per-device permissionMode, canRestoreDeleted & canPermanentDelete on linked workspace
+                        val myDeviceDoc = devList.find { it.deviceId == authInfo.deviceId }
+                        if (!isOwnWs && myDeviceDoc != null && authInfo.deviceRole == DeviceAuthInfo.ROLE_SECONDARY) {
+                            val perm = myDeviceDoc.permissionMode
+                            val canRes = myDeviceDoc.canRestoreDeleted && perm != DeviceAuthInfo.PERMISSION_READ_ONLY
+                            val canPermDel = myDeviceDoc.canPermanentDelete && perm != DeviceAuthInfo.PERMISSION_READ_ONLY
+                            val prevAuth = DeviceRegistrationManager.getAuthInfo(context)
+                            DeviceRegistrationManager.updateCurrentDevicePermission(context, perm)
+                            DeviceRegistrationManager.updateCurrentDeviceRestorePermission(context, canRes)
+                            DeviceRegistrationManager.updateCurrentDevicePermanentDeletePermission(context, canPermDel)
+                            if (prevAuth.permissionMode != perm ||
+                                prevAuth.canRestoreDeleted != canRes ||
+                                prevAuth.canPermanentDelete != canPermDel
+                            ) {
+                                onCurrentPermissionChanged(perm)
+                            }
+                        }
+                    }
+                }
+
+            // 3. Listen to Incoming Remote Pairing Requests on own workspace (even if Device B is also linked to Shop A)
+            if (isOwnWs) {
+                activeListeners += wsRef.collection("pairing_requests")
+                    .whereEqualTo("adminUid", currentUid)
+                    .addSnapshotListener { snap, err ->
+                        if (err != null) {
+                            Log.w(TAG, "Pairing requests listener ($targetWsId) error: ${err.message}")
+                            return@addSnapshotListener
+                        }
+                        if (snap != null) {
+                            val pending = snap.documents.mapNotNull { doc ->
+                                val req = doc.toObject(CloudPairingRequest::class.java) ?: return@mapNotNull null
+                                val reqDevId = req.deviceId.trim()
+                                val isSelfDevice = (reqDevId.isNotBlank() && (reqDevId == authInfo.deviceId.trim() || reqDevId == authInfo.ownDeviceId.trim())) ||
+                                    (reqDevId.isBlank() && req.requesterUid == currentUid)
+                                if (req.status == PairingRequest.STATUS_PENDING && !isSelfDevice) {
+                                    PairingRequest(
+                                        requestId = req.requestId,
+                                        requestingDeviceName = req.deviceName,
+                                        phoneNumber = req.phoneNumber,
+                                        otpCode = "",
+                                        status = req.status,
+                                        deviceModel = req.deviceModel,
+                                        requestedRole = req.requestedRole,
+                                        businessName = getCachedWorkspaceFor(targetWsId)?.businessName ?: authInfo.businessName,
+                                        requesterUid = req.requesterUid,
+                                        requesterDeviceId = req.deviceId,
+                                        workspaceId = req.workspaceId
+                                    )
+                                } else null
+                            }.distinctBy { it.requesterDeviceId.ifBlank { it.requestId } }
+                            onIncomingPairingRequests(pending)
+                        }
+                    }
+            }
+
+            // 4. Listen to all 15 synced business data subcollections
+            fun listenCollection(colName: String, onDocs: suspend (List<DocumentSnapshot>) -> Unit) {
+                activeListeners += wsRef.collection(colName)
+                    .whereArrayContains("memberUids", currentUid)
+                    .addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+                        if (err != null) {
+                            Log.w(TAG, "Sync listener ($targetWsId/$colName) error: ${err.message}")
+                            return@addSnapshotListener
+                        }
+                        if (snap != null) {
                             scope.launch(Dispatchers.IO) {
-                                val ok = propagateMemberUids(workspaceId, currentUid, ws.memberUids)
-                                if (ok) {
-                                    syncPrefs.edit().putString("propagated_members_$workspaceId", memberHash).apply()
+                                onDocs(snap.documents)
+                                if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
+                                    _syncState.value = CloudSyncState.SYNCED
+                                    _syncError.value = null
+                                    recordLastSyncSuccess()
                                 }
                             }
                         }
                     }
-                    // If non-admin, reflect workspace role updates
-                    if (ws.ownerUid != currentUid) {
-                        val roleInWs = ws.memberRoles[currentUid]
-                        if (roleInWs == DeviceAuthInfo.PERMISSION_READ_ONLY || roleInWs == DeviceAuthInfo.PERMISSION_READ_WRITE) {
-                            DeviceRegistrationManager.updateCurrentDevicePermission(context, roleInWs)
-                            onCurrentPermissionChanged(roleInWs)
-                        }
-                    }
-                    if (!snap.metadata.isFromCache) {
-                        _syncState.value = CloudSyncState.SYNCED
-                        _syncError.value = null
-                        recordLastSyncSuccess()
-                    }
+            }
+
+            val isSecondaryDevice = !isOwnWs
+            val isLocalPrimaryAdmin = isOwnWs
+            val protectedOwnDevId = if (isOwnWs) "" else authInfo.ownDeviceId.trim()
+            listenCollection("deleted_tombstones") { docs ->
+                val tombstones = docs.mapNotNull { CloudMapper.docToTombstone(it) }
+                if (tombstones.isNotEmpty()) {
+                    localRepository.applyRemoteTombstones(tombstones)
                 }
             }
-        }
-
-        // 2. Listen to Linked Devices subcollection
-        activeListeners += wsRef.collection("devices")
-            .whereArrayContains("memberUids", currentUid)
-            .addSnapshotListener { snap, err ->
-                if (err != null) {
-                    Log.w(TAG, "Devices listener error: ${err.message}")
-                    return@addSnapshotListener
-                }
-                if (snap != null) {
-                    val devList = snap.documents.mapNotNull { d ->
-                        val cDev = d.toObject(CloudWorkspaceDevice::class.java) ?: return@mapNotNull null
-                        LinkedDeviceInfo(
-                            deviceId = cDev.deviceId,
-                            deviceName = cDev.deviceName,
-                            deviceRole = if (cDev.deviceRole == DeviceAuthInfo.ROLE_PRIMARY) {
-                                "Admin / Master Device"
-                            } else if (cDev.permissionMode == DeviceAuthInfo.PERMISSION_READ_ONLY) {
-                                "Viewer (Read-Only)"
-                            } else {
-                                "Counter Staff (Full Control)"
-                            },
-                            phoneNumber = cDev.phoneNumber,
-                            linkedAt = cDev.linkedAtMillis,
-                            lastActive = cDev.lastActiveAtMillis,
-                            isCurrentDevice = (cDev.deviceId == authInfo.deviceId),
-                            model = cDev.model,
-                            permissionMode = cDev.permissionMode,
-                            ownerUid = cDev.ownerUid,
-                            active = cDev.active,
-                            userName = cDev.userName,
-                            userGmail = cDev.userGmail,
-                            canRestoreDeleted = cDev.canRestoreDeleted || (cDev.deviceRole == DeviceAuthInfo.ROLE_PRIMARY),
-                            canPermanentDelete = cDev.canPermanentDelete || (cDev.deviceRole == DeviceAuthInfo.ROLE_PRIMARY)
+            listenCollection("businesses") { docs ->
+                val wsOwner = getCachedWorkspaceFor(targetWsId)?.ownerName.orEmpty()
+                docs.forEach { d ->
+                    CloudMapper.docToBusiness(d)?.let { biz ->
+                        localRepository.upsertBusinessFromCloud(
+                            cloud = biz,
+                            currentDeviceId = devIdForWs,
+                            isSecondaryDevice = isSecondaryDevice,
+                            isLocalPrimaryAdmin = isLocalPrimaryAdmin,
+                            protectedOwnDeviceId = protectedOwnDevId
                         )
-                    }
-                    DeviceRegistrationManager.saveLinkedDevices(context, devList)
-                    onDevicesUpdated(devList)
-
-                    // Track exact per-device permissionMode, canRestoreDeleted & canPermanentDelete
-                    val myDeviceDoc = devList.find { it.deviceId == authInfo.deviceId }
-                    if (myDeviceDoc != null && authInfo.deviceRole == DeviceAuthInfo.ROLE_SECONDARY) {
-                        val perm = myDeviceDoc.permissionMode
-                        val canRes = myDeviceDoc.canRestoreDeleted && perm != DeviceAuthInfo.PERMISSION_READ_ONLY
-                        val canPermDel = myDeviceDoc.canPermanentDelete && perm != DeviceAuthInfo.PERMISSION_READ_ONLY
-                        val prevAuth = DeviceRegistrationManager.getAuthInfo(context)
-                        DeviceRegistrationManager.updateCurrentDevicePermission(context, perm)
-                        DeviceRegistrationManager.updateCurrentDeviceRestorePermission(context, canRes)
-                        DeviceRegistrationManager.updateCurrentDevicePermanentDeletePermission(context, canPermDel)
-                        if (prevAuth.permissionMode != perm ||
-                            prevAuth.canRestoreDeleted != canRes ||
-                            prevAuth.canPermanentDelete != canPermDel
-                        ) {
-                            onCurrentPermissionChanged(perm)
+                        if (!isOwnWs && (protectedOwnDevId.isBlank() || biz.createdByDeviceId.trim() != protectedOwnDevId)) {
+                            DeviceRegistrationManager.recordLinkedBusinessWorkspace(
+                                context = context,
+                                businessSyncId = biz.syncId,
+                                workspaceId = targetWsId,
+                                ownerName = wsOwner
+                            )
                         }
                     }
                 }
+                localRepository.reconcileSyncRelationships()
             }
-
-        // 3. Listen to Incoming Remote Pairing Requests (Admin only, deduplicated & filtering out self)
-        if (authInfo.isPrimaryAdmin) {
-            activeListeners += wsRef.collection("pairing_requests")
-                .whereEqualTo("adminUid", currentUid)
-                .addSnapshotListener { snap, err ->
-                    if (err != null) {
-                        Log.w(TAG, "Pairing requests listener error: ${err.message}")
-                        return@addSnapshotListener
-                    }
-                    if (snap != null) {
-                        val pending = snap.documents.mapNotNull { doc ->
-                            val req = doc.toObject(CloudPairingRequest::class.java) ?: return@mapNotNull null
-                            val reqDevId = req.deviceId.trim()
-                            val isSelfDevice = (reqDevId.isNotBlank() && (reqDevId == authInfo.deviceId.trim() || reqDevId == authInfo.ownDeviceId.trim())) ||
-                                (reqDevId.isBlank() && req.requesterUid == currentUid)
-                            if (req.status == PairingRequest.STATUS_PENDING && !isSelfDevice) {
-                                PairingRequest(
-                                    requestId = req.requestId,
-                                    requestingDeviceName = req.deviceName,
-                                    phoneNumber = req.phoneNumber,
-                                    otpCode = "",
-                                    status = req.status,
-                                    deviceModel = req.deviceModel,
-                                    requestedRole = req.requestedRole,
-                                    businessName = cachedWorkspace?.businessName ?: authInfo.businessName,
-                                    requesterUid = req.requesterUid,
-                                    requesterDeviceId = req.deviceId,
-                                    workspaceId = req.workspaceId
-                                )
-                            } else null
-                        }.distinctBy { it.requesterDeviceId.ifBlank { it.requestId } }
-                        onIncomingPairingRequests(pending)
+            listenCollection("products") { docs ->
+                docs.forEach { d -> CloudMapper.docToProduct(d)?.let { localRepository.upsertProductFromCloud(it, devIdForWs, isLocalPrimaryAdmin) } }
+            }
+            listenCollection("parties") { docs ->
+                docs.forEach { d -> CloudMapper.docToParty(d)?.let { localRepository.upsertPartyFromCloud(it, devIdForWs, isLocalPrimaryAdmin) } }
+                localRepository.reconcileSyncRelationships()
+            }
+            listenCollection("khata_transactions") { docs ->
+                docs.forEach { d -> CloudMapper.docToKhataTx(d)?.let { localRepository.upsertKhataTxFromCloud(it, devIdForWs, isLocalPrimaryAdmin) } }
+            }
+            listenCollection("sales") { docs ->
+                docs.forEach { d ->
+                    CloudMapper.docToSaleAndItems(d)?.let { (sale, items) ->
+                        localRepository.upsertSaleFromCloud(sale, items, devIdForWs, isLocalPrimaryAdmin)
                     }
                 }
-        }
-
-        // 4. Listen to all 6 synced business data subcollections
-        fun listenCollection(colName: String, onDocs: suspend (List<DocumentSnapshot>) -> Unit) {
-            activeListeners += wsRef.collection(colName)
-                .whereArrayContains("memberUids", currentUid)
-                .addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
-                    if (err != null) {
-                        Log.w(TAG, "Sync listener ($colName) error: ${err.message}")
-                        return@addSnapshotListener
-                    }
-                    if (snap != null) {
-                        scope.launch(Dispatchers.IO) {
-                            onDocs(snap.documents)
-                            if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
-                                _syncState.value = CloudSyncState.SYNCED
-                                _syncError.value = null
-                                recordLastSyncSuccess()
-                            }
-                        }
+            }
+            listenCollection("expenses") { docs ->
+                docs.forEach { d -> CloudMapper.docToExpense(d)?.let { localRepository.upsertExpenseFromCloud(it, devIdForWs, isLocalPrimaryAdmin) } }
+            }
+            listenCollection("purchases") { docs ->
+                docs.forEach { d ->
+                    CloudErpMappers.docToPurchaseAndItems(d)?.let { (pur, items) ->
+                        localRepository.upsertPurchaseFromCloud(pur, items)
                     }
                 }
+            }
+            listenCollection("sale_returns") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToSaleReturn(d)?.let { localRepository.upsertSaleReturnFromCloud(it) } }
+            }
+            listenCollection("purchase_returns") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToPurchaseReturn(d)?.let { localRepository.upsertPurchaseReturnFromCloud(it) } }
+            }
+            listenCollection("stock_movements") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToStockMovement(d)?.let { localRepository.upsertStockMovementFromCloud(it) } }
+            }
+            listenCollection("cash_bank_accounts") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToCashBankAccount(d)?.let { localRepository.upsertCashBankAccountFromCloud(it) } }
+            }
+            listenCollection("cash_bank_transactions") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToCashBankTx(d)?.let { localRepository.upsertCashBankTransactionFromCloud(it) } }
+            }
+            listenCollection("audit_logs") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToAuditLog(d)?.let { localRepository.upsertAuditLogFromCloud(it) } }
+            }
+            listenCollection("diary_entries") { docs ->
+                docs.forEach { d -> CloudErpMappers.docToDiaryEntry(d)?.let { localRepository.upsertDiaryEntryFromCloud(it, devIdForWs) } }
+            }
         }
 
-        val currentDevId = authInfo.deviceId
-        val isSecondaryDevice = !authInfo.isPrimaryAdmin
-        val isLocalPrimaryAdmin = authInfo.isPrimaryAdmin
-        listenCollection("deleted_tombstones") { docs ->
-            val tombstones = docs.mapNotNull { CloudMapper.docToTombstone(it) }
-            if (tombstones.isNotEmpty()) {
-                localRepository.applyRemoteTombstones(tombstones)
-            }
+        if (workspaceId.isNotBlank()) {
+            val primaryIsOwn = (cleanOwnWs.isNotBlank() && workspaceId == cleanOwnWs) ||
+                (authInfo.isPrimaryAdmin && cleanOwnWs.isBlank())
+            attachWorkspaceListeners(workspaceId, isOwnWs = primaryIsOwn)
         }
-        listenCollection("businesses") { docs ->
-            docs.forEach { d -> CloudMapper.docToBusiness(d)?.let { localRepository.upsertBusinessFromCloud(it, currentDevId, isSecondaryDevice, isLocalPrimaryAdmin) } }
-            localRepository.reconcileSyncRelationships()
-        }
-        listenCollection("products") { docs ->
-            docs.forEach { d -> CloudMapper.docToProduct(d)?.let { localRepository.upsertProductFromCloud(it, currentDevId, isLocalPrimaryAdmin) } }
-        }
-        listenCollection("parties") { docs ->
-            docs.forEach { d -> CloudMapper.docToParty(d)?.let { localRepository.upsertPartyFromCloud(it, currentDevId, isLocalPrimaryAdmin) } }
-            localRepository.reconcileSyncRelationships()
-        }
-        listenCollection("khata_transactions") { docs ->
-            docs.forEach { d -> CloudMapper.docToKhataTx(d)?.let { localRepository.upsertKhataTxFromCloud(it, currentDevId, isLocalPrimaryAdmin) } }
-        }
-        listenCollection("sales") { docs ->
-            docs.forEach { d ->
-                CloudMapper.docToSaleAndItems(d)?.let { (sale, items) ->
-                    localRepository.upsertSaleFromCloud(sale, items, currentDevId, isLocalPrimaryAdmin)
-                }
-            }
-        }
-        listenCollection("expenses") { docs ->
-            docs.forEach { d -> CloudMapper.docToExpense(d)?.let { localRepository.upsertExpenseFromCloud(it, currentDevId, isLocalPrimaryAdmin) } }
-        }
-        listenCollection("purchases") { docs ->
-            docs.forEach { d ->
-                CloudErpMappers.docToPurchaseAndItems(d)?.let { (pur, items) ->
-                    localRepository.upsertPurchaseFromCloud(pur, items)
-                }
-            }
-        }
-        listenCollection("sale_returns") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToSaleReturn(d)?.let { localRepository.upsertSaleReturnFromCloud(it) } }
-        }
-        listenCollection("purchase_returns") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToPurchaseReturn(d)?.let { localRepository.upsertPurchaseReturnFromCloud(it) } }
-        }
-        listenCollection("stock_movements") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToStockMovement(d)?.let { localRepository.upsertStockMovementFromCloud(it) } }
-        }
-        listenCollection("cash_bank_accounts") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToCashBankAccount(d)?.let { localRepository.upsertCashBankAccountFromCloud(it) } }
-        }
-        listenCollection("cash_bank_transactions") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToCashBankTx(d)?.let { localRepository.upsertCashBankTransactionFromCloud(it) } }
-        }
-        listenCollection("audit_logs") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToAuditLog(d)?.let { localRepository.upsertAuditLogFromCloud(it) } }
-        }
-        listenCollection("diary_entries") { docs ->
-            docs.forEach { d -> CloudErpMappers.docToDiaryEntry(d)?.let { localRepository.upsertDiaryEntryFromCloud(it, currentDevId) } }
+        if (cleanOwnWs.isNotBlank() && cleanOwnWs != workspaceId) {
+            attachWorkspaceListeners(cleanOwnWs, isOwnWs = true)
         }
     }
 
@@ -2634,15 +2907,24 @@ class CloudSyncRepository(
     // PUSH LOCAL PENDING MUTATIONS TO FIRESTORE (RESPECTS READ-ONLY & CREATEDAT)
     // =========================================================================
 
-    suspend fun pushPendingChanges(workspaceId: String, currentUid: String): Boolean {
+    suspend fun pushPendingChanges(
+        workspaceId: String,
+        currentUid: String,
+        forceSecondaryMode: Boolean = false
+    ): Boolean {
         if (workspaceId.isBlank()) {
             _syncState.value = CloudSyncState.FAILED
             _syncError.value = "Workspace ID missing — please reconnect your account"
             return false
         }
         val auth = DeviceRegistrationManager.getAuthInfo(context)
-        if (!auth.canWriteData) {
-            Log.i(TAG, "Skipping cloud push: current device is Read-Only")
+        val isOwnWorkspace = !forceSecondaryMode && (
+            (auth.hasOwnMainAccount && auth.ownWorkspaceId.isNotBlank() && workspaceId == auth.ownWorkspaceId) ||
+                (auth.isPrimaryAdmin && auth.ownWorkspaceId.isBlank() && workspaceId == auth.workspaceId)
+            )
+        val effectiveCanWrite = isOwnWorkspace || auth.canWriteData
+        if (!effectiveCanWrite) {
+            Log.i(TAG, "Skipping cloud push ($workspaceId): current device is Read-Only")
             return true
         }
 
@@ -2651,7 +2933,7 @@ class CloudSyncRepository(
         return try {
             val wsRef = firestore.collection("workspaces").document(workspaceId)
             val wsSnap = retryTransientOp { wsRef.get().await() }
-            var ws = wsSnap.toObject(CloudWorkspace::class.java) ?: cachedWorkspace
+            var ws = wsSnap.toObject(CloudWorkspace::class.java) ?: getCachedWorkspaceFor(workspaceId)
             if ((ws == null || !ws.memberUids.contains(currentUid)) && wsSnap.metadata.isFromCache) {
                 try {
                     val serverWsSnap = retryTransientOp(maxAttempts = 2) { wsRef.get(Source.SERVER).await() }
@@ -2660,30 +2942,31 @@ class CloudSyncRepository(
                 }
             }
             val currentUser = try { com.google.firebase.Firebase.auth.currentUser } catch (_: Exception) { null }
-            if (ws != null && currentUser != null && currentUser.uid == currentUid &&
+            if (isOwnWorkspace && ws != null && currentUser != null && currentUser.uid == currentUid &&
                 ws!!.ownerUid != currentUid &&
                 ws!!.ownerEmail.equals(currentUser.email, ignoreCase = true)
             ) {
                 val recoveredId = findWorkspaceForRecovery(currentUser, auth.phoneNumber).getOrNull()
                 if (!recoveredId.isNullOrBlank()) {
-                    ws = cachedWorkspace ?: ws
+                    ws = getCachedWorkspaceFor(recoveredId) ?: cachedWorkspace ?: ws
                 }
             }
-            if (ws == null && auth.isPrimaryAdmin) {
+            if (ws == null && isOwnWorkspace) {
                 if (currentUser != null && currentUser.uid == currentUid) {
+                    val ownDev = auth.ownDeviceId.ifBlank { auth.deviceId }
                     val healedId = ensureAdminWorkspace(
                         user = currentUser,
                         phone = auth.phoneNumber,
                         ownerName = auth.ownerName,
                         businessName = auth.businessName.ifBlank { "IPKbizpro" },
-                        deviceId = auth.deviceId,
-                        deviceName = auth.deviceName
+                        deviceId = ownDev,
+                        deviceName = "Main Phone (Admin)"
                     ).getOrNull()
                     if (!healedId.isNullOrBlank()) {
                         ws = retryTransientOp {
                             firestore.collection("workspaces").document(healedId).get().await()
                                 .toObject(CloudWorkspace::class.java)
-                        } ?: cachedWorkspace
+                        } ?: getCachedWorkspaceFor(healedId) ?: cachedWorkspace
                     }
                 }
             }
@@ -2698,8 +2981,7 @@ class CloudSyncRepository(
                 }
                 return false
             }
-            cachedWorkspace = ws
-            cachedWorkspaceId = workspaceId
+            cacheWorkspace(workspaceId, ws!!)
 
             val adminUid = ws!!.ownerUid
             val memberUids = (ws!!.memberUids + adminUid).distinct().take(60)
@@ -2778,7 +3060,7 @@ class CloudSyncRepository(
                         val existingDeleted = existingSnap.getBoolean("deleted") == true
                         val map = buildMap(false, effectiveMembers)
                         val incomingDeleted = map["deleted"] == true
-                        if (existingDeleted && !incomingDeleted && currentUid != adminUid && !auth.canRecoverDeleted) {
+                        if (existingDeleted && !incomingDeleted && currentUid != adminUid && !isOwnWorkspace && !auth.canRecoverDeleted) {
                             return Pair(false, "ڈیلیٹ ریکارڈ واپس لانے کے لیے مین ایڈمن کی منظوری ضروری ہے")
                         }
                         try {
@@ -2799,7 +3081,7 @@ class CloudSyncRepository(
                     val classified = CloudSyncErrorClassifier.classify(
                         t = e,
                         isMemberInWorkspace = isMemberOnServer,
-                        isReadOnly = !auth.canWriteData
+                        isReadOnly = !effectiveCanWrite
                     )
                     Log.w(TAG, "pushDoc failed ($collection/$safeId): ${e.message}")
                     allSucceeded = false
@@ -2816,6 +3098,22 @@ class CloudSyncRepository(
                 }
             }
 
+            // Dual-Profile Isolation: keep Own Business records in Own Workspace and Linked Business records in Linked Workspace
+            val excludedBizSyncIds = localRepository.getAllBusinessesSnapshot()
+                .filter { b ->
+                    val creatorDevId = b.createdByDeviceId.trim()
+                    val canManageLocal = DeviceRegistrationManager.canDeviceManageBusiness(b, auth)
+                    if (isOwnWorkspace) {
+                        !canManageLocal || (b.syncId.isNotBlank() && b.syncId in auth.linkedBusinessSyncIds)
+                    } else {
+                        (auth.ownDeviceId.isNotBlank() && creatorDevId == auth.ownDeviceId.trim()) ||
+                            (auth.hasOwnMainAccount && b.syncId.isNotBlank() && b.syncId !in auth.linkedBusinessSyncIds)
+                    }
+                }
+                .map { it.syncId }
+                .filter { it.isNotBlank() }
+                .toSet()
+
             // 0. Permanent Deletion Tombstones & Target Document Removal (Admin authority)
             fun targetCollectionForTombstone(entityType: String): String? = when (entityType) {
                 DeletionTombstone.TYPE_BUSINESS -> "businesses"
@@ -2831,12 +3129,13 @@ class CloudSyncRepository(
                 else -> null
             }
 
-            val canPermanentDeleteInCloud = (auth.isPrimaryAdmin && currentUid == adminUid) ||
-                (auth.canPermanentDeleteItems && ws!!.permanentDeleteUids.contains(currentUid))
+            val canPermanentDeleteInCloud = (isOwnWorkspace && currentUid == adminUid) ||
+                (!isOwnWorkspace && effectiveCanWrite && auth.canPermanentDeleteItems && ws!!.permanentDeleteUids.contains(currentUid))
 
             if (canPermanentDeleteInCloud) {
                 for (tomb in localRepository.getPendingSyncTombstones()) {
                     if (abortFastForOffline) break
+                    if (tomb.businessSyncId.isNotBlank() && tomb.businessSyncId in excludedBizSyncIds) continue
                     val (tombOk, tombErr) = pushDoc("deleted_tombstones", tomb.syncId) { inc, effMembers ->
                         CloudMapper.tombstoneToMap(tomb, workspaceId, adminUid, effMembers, inc)
                     }
@@ -2858,7 +3157,7 @@ class CloudSyncRepository(
                                 // Already absent on server -> treat as clean success
                                 deleteConfirmed = true
                             } else {
-                                val classified = CloudSyncErrorClassifier.classify(fe, isMemberOnServer, !auth.canWriteData)
+                                val classified = CloudSyncErrorClassifier.classify(fe, isMemberOnServer, !effectiveCanWrite)
                                 deleteConfirmed = false
                                 allSucceeded = false
                                 if (classified.isOfflineOrTransient) {
@@ -2873,7 +3172,7 @@ class CloudSyncRepository(
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (ex: Exception) {
-                            val classified = CloudSyncErrorClassifier.classify(ex, isMemberOnServer, !auth.canWriteData)
+                            val classified = CloudSyncErrorClassifier.classify(ex, isMemberOnServer, !effectiveCanWrite)
                             deleteConfirmed = false
                             allSucceeded = false
                             if (classified.isOfflineOrTransient) {
@@ -2894,26 +3193,12 @@ class CloudSyncRepository(
                 }
             }
 
-            // Case 1/Case 3 Isolation: Secondary devices must NOT leak their own private businesses or records into Admin's workspace
-            val excludedPrivateBizSyncIds = if (!auth.isPrimaryAdmin) {
-                localRepository.getAllBusinessesSnapshot()
-                    .filter { b ->
-                        val creatorDevId = b.createdByDeviceId.trim()
-                        (auth.ownDeviceId.isNotBlank() && creatorDevId == auth.ownDeviceId.trim()) ||
-                            (auth.hasOwnMainAccount && creatorDevId == auth.deviceId.trim() && b.syncId !in auth.linkedBusinessSyncIds)
-                    }
-                    .map { it.syncId }
-                    .filter { it.isNotBlank() }
-                    .toSet()
-            } else emptySet()
-
             // 1. Businesses (Secondary devices must NEVER upload default local or private businesses to Admin workspace)
             for (biz in localRepository.getPendingSyncBusinesses()) {
                 if (abortFastForOffline) break
-                if (!auth.isPrimaryAdmin) {
-                    if (biz.syncId !in excludedPrivateBizSyncIds) {
-                        localRepository.markBusinessSynced(biz.id)
-                    }
+                if (biz.syncId in excludedBizSyncIds) continue
+                if (!isOwnWorkspace) {
+                    localRepository.markBusinessSynced(biz.id)
                     continue
                 }
                 val (ok, err) = pushDoc("businesses", biz.syncId) { inc, effMembers ->
@@ -2926,7 +3211,7 @@ class CloudSyncRepository(
             // 2. Products
             for (prod in localRepository.getPendingSyncProducts()) {
                 if (abortFastForOffline) break
-                if (prod.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (prod.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("products", prod.syncId) { inc, effMembers ->
                     CloudMapper.productToMap(prod, workspaceId, adminUid, effMembers, inc)
                 }
@@ -2937,7 +3222,7 @@ class CloudSyncRepository(
             // 3. Parties
             for (party in localRepository.getPendingSyncParties()) {
                 if (abortFastForOffline) break
-                if (party.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (party.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("parties", party.syncId) { inc, effMembers ->
                     CloudMapper.partyToMap(party, workspaceId, adminUid, effMembers, inc)
                 }
@@ -2948,7 +3233,7 @@ class CloudSyncRepository(
             // 4. Khata Transactions
             for (tx in localRepository.getPendingSyncKhataTransactions()) {
                 if (abortFastForOffline) break
-                if (tx.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (tx.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("khata_transactions", tx.syncId) { inc, effMembers ->
                     CloudMapper.khataTxToMap(tx, workspaceId, adminUid, effMembers, inc)
                 }
@@ -2959,7 +3244,7 @@ class CloudSyncRepository(
             // 5. Sales & Items
             for (sale in localRepository.getPendingSyncSales()) {
                 if (abortFastForOffline) break
-                if (sale.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (sale.businessSyncId in excludedBizSyncIds) continue
                 val items = localRepository.getSaleItemsSync(sale.id)
                 val (ok, err) = pushDoc("sales", sale.syncId) { inc, effMembers ->
                     CloudMapper.saleToMap(sale, items, workspaceId, adminUid, effMembers, inc)
@@ -2971,7 +3256,7 @@ class CloudSyncRepository(
             // 6. Expenses
             for (exp in localRepository.getPendingSyncExpenses()) {
                 if (abortFastForOffline) break
-                if (exp.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (exp.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("expenses", exp.syncId) { inc, effMembers ->
                     CloudMapper.expenseToMap(exp, workspaceId, adminUid, effMembers, inc)
                 }
@@ -2982,7 +3267,7 @@ class CloudSyncRepository(
             // 7. Purchases & Items
             for (pur in localRepository.getPendingSyncPurchases()) {
                 if (abortFastForOffline) break
-                if (pur.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (pur.businessSyncId in excludedBizSyncIds) continue
                 val items = localRepository.getPurchaseItemsSync(pur.id)
                 val (ok, err) = pushDoc("purchases", pur.syncId) { inc, effMembers ->
                     CloudErpMappers.purchaseToMap(pur, items, workspaceId, adminUid, effMembers, inc)
@@ -2994,7 +3279,7 @@ class CloudSyncRepository(
             // 8. Sale Returns
             for (ret in localRepository.getPendingSyncSaleReturns()) {
                 if (abortFastForOffline) break
-                if (ret.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (ret.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("sale_returns", ret.syncId) { inc, effMembers ->
                     CloudErpMappers.saleReturnToMap(ret, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3005,7 +3290,7 @@ class CloudSyncRepository(
             // 9. Purchase Returns
             for (ret in localRepository.getPendingSyncPurchaseReturns()) {
                 if (abortFastForOffline) break
-                if (ret.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (ret.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("purchase_returns", ret.syncId) { inc, effMembers ->
                     CloudErpMappers.purchaseReturnToMap(ret, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3016,7 +3301,7 @@ class CloudSyncRepository(
             // 10. Stock Movements
             for (mv in localRepository.getPendingSyncStockMovements()) {
                 if (abortFastForOffline) break
-                if (mv.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (mv.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("stock_movements", mv.syncId) { inc, effMembers ->
                     CloudErpMappers.stockMovementToMap(mv, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3027,7 +3312,7 @@ class CloudSyncRepository(
             // 11. Cash & Bank Accounts
             for (acc in localRepository.getPendingSyncCashBankAccounts()) {
                 if (abortFastForOffline) break
-                if (acc.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (acc.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("cash_bank_accounts", acc.syncId) { inc, effMembers ->
                     CloudErpMappers.cashBankAccountToMap(acc, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3038,7 +3323,7 @@ class CloudSyncRepository(
             // 12. Cash & Bank Transactions
             for (tx in localRepository.getPendingSyncCashBankTransactions()) {
                 if (abortFastForOffline) break
-                if (tx.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (tx.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("cash_bank_transactions", tx.syncId) { inc, effMembers ->
                     CloudErpMappers.cashBankTxToMap(tx, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3049,7 +3334,7 @@ class CloudSyncRepository(
             // 13. Audit Logs
             for (log in localRepository.getPendingSyncAuditLogs()) {
                 if (abortFastForOffline) break
-                if (log.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (log.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("audit_logs", log.syncId) { inc, effMembers ->
                     CloudErpMappers.auditLogToMap(log, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3060,7 +3345,7 @@ class CloudSyncRepository(
             // 14. Business Diary & Reminders
             for (entry in localRepository.getPendingSyncDiaryEntries()) {
                 if (abortFastForOffline) break
-                if (entry.businessSyncId in excludedPrivateBizSyncIds) continue
+                if (entry.businessSyncId in excludedBizSyncIds) continue
                 val (ok, err) = pushDoc("diary_entries", entry.syncId) { inc, effMembers ->
                     CloudErpMappers.diaryEntryToMap(entry, workspaceId, adminUid, effMembers, inc)
                 }
@@ -3069,7 +3354,7 @@ class CloudSyncRepository(
             }
 
             // If Admin has other linked devices, ensure any newly added members are propagated reliably
-            if (auth.isPrimaryAdmin && currentUid == adminUid && memberUids.size > 1 && !abortFastForOffline) {
+            if (isOwnWorkspace && currentUid == adminUid && memberUids.size > 1 && !abortFastForOffline) {
                 val memberHash = memberUids.sorted().joinToString(",")
                 val prevPropHash = syncPrefs.getString("propagated_members_$workspaceId", "") ?: ""
                 if (memberHash != prevPropHash) {

@@ -293,7 +293,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     val isRegistered: StateFlow<Boolean> = _deviceAuthInfo.map { it.isRegistered }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), initialAuthInfo.isRegistered)
 
-    private val _linkedDevices = MutableStateFlow(DeviceRegistrationManager.getLinkedDevices(application))
+    private val _linkedDevices = MutableStateFlow(
+        if (initialAuthInfo.workspaceId.isNotBlank()) {
+            DeviceRegistrationManager.getLinkedDevicesForWorkspace(application, initialAuthInfo.workspaceId)
+        } else {
+            DeviceRegistrationManager.getLinkedDevices(application)
+        }
+    )
     val linkedDevices: StateFlow<List<LinkedDeviceInfo>> = _linkedDevices.asStateFlow()
 
     private val _pendingPairingRequest = MutableStateFlow(DeviceRegistrationManager.getPendingPairingRequest(application))
@@ -385,11 +391,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     private val _autoDriveSyncEnabled = MutableStateFlow(DeviceRegistrationManager.isAutoDriveSyncEnabled(application))
     val autoDriveSyncEnabled: StateFlow<Boolean> = _autoDriveSyncEnabled.asStateFlow()
 
+    private val _lastCloudVaultSyncTime = MutableStateFlow(syncMetaPrefs.getLong("vault_backup_ts", 0L))
+    val lastCloudVaultSyncTime: StateFlow<Long> = _lastCloudVaultSyncTime.asStateFlow()
+
+    private val _cloudVaultError = MutableStateFlow<String?>(null)
+    val cloudVaultError: StateFlow<String?> = _cloudVaultError.asStateFlow()
+
     private val _lastDriveSyncTime = MutableStateFlow(
-        maxOf(
-            DeviceRegistrationManager.getLastDriveSyncTime(application),
-            syncMetaPrefs.getLong("vault_backup_ts", 0L)
-        )
+        DeviceRegistrationManager.getLastDriveSyncTime(application)
     )
     val lastDriveSyncTime: StateFlow<Long> = _lastDriveSyncTime.asStateFlow()
 
@@ -549,6 +558,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         list.find { it.id == id } ?: list.firstOrNull() ?: BusinessProfile(id = 1L, name = "IPKbizpro")
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BusinessProfile(id = 1L, name = "IPKbizpro"))
 
+    val effectiveDeviceAuth: StateFlow<DeviceAuthInfo> = combine(_deviceAuthInfo, activeBusiness) { raw, biz ->
+        DeviceRegistrationManager.effectiveAuthForBusiness(biz, raw, getApplication())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), initialAuthInfo)
+
+    private fun currentEffectiveAuth(biz: BusinessProfile? = activeBusiness.value): DeviceAuthInfo =
+        DeviceRegistrationManager.effectiveAuthForBusiness(biz, _deviceAuthInfo.value, getApplication())
+
     // ERP Configuration (Language/RTL, Costing Method, Negative Stock, Staff Role, Notifications)
     private val _erpConfig = MutableStateFlow(ErpConfigManager.getConfig(application))
     val erpConfig: StateFlow<ErpConfig> = _erpConfig.asStateFlow()
@@ -586,9 +602,20 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         _cartItems.value = emptyList()
         _selectedCustomerForSale.value = null
         _selectedPartyIdForDetail.value = null
+        _activeShareableOtp.value = null
+        _activeQrInviteToken.value = null
+        _onlineInviteError.value = null
+        _pairingUiStatus.value = PairingUiStatus.Idle
+        activeOtpWasCloudBacked = false
         viewModelScope.launch {
-            repository.erpHelper.ensureDefaultCashBankAccounts(id, _deviceAuthInfo.value, currentFirebaseUid())
             val biz = repository.getBusinessById(id)
+            val effAuth = currentEffectiveAuth(biz)
+            _linkedDevices.value = if (effAuth.workspaceId.isNotBlank()) {
+                DeviceRegistrationManager.getLinkedDevicesForWorkspace(getApplication(), effAuth.workspaceId)
+            } else {
+                DeviceRegistrationManager.getLinkedDevices(getApplication())
+            }
+            repository.erpHelper.ensureDefaultCashBankAccounts(id, effAuth, currentFirebaseUid())
             if (biz != null) {
                 autoPopulateTradeStockIfNeeded(biz, forceAddMissing = false, showToast = true)
             }
@@ -596,7 +623,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun ensureCanWrite(): Boolean {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         if (!auth.canWriteData) {
             emitMessage("⛔ Read-Only Mode: مین ایڈمن نے اس موبائل کو صرف دیکھنے (View Only) کی اجازت دی ہے۔")
             return false
@@ -625,8 +652,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             val uid = currentFirebaseUid()
-            val auth = _deviceAuthInfo.value
-            val creatorDevId = auth.ownDeviceId.ifBlank { auth.deviceId }
+            val rawAuth = _deviceAuthInfo.value
+            val effAuth = currentEffectiveAuth()
+            val creatorDevId = rawAuth.ownDeviceId.ifBlank { rawAuth.deviceId }
             val profile = BusinessProfile(
                 name = name.trim().ifEmpty { "New Business" },
                 ownerName = ownerName.trim(),
@@ -638,11 +666,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 createdByDeviceId = creatorDevId,
                 createdByUserId = uid
             )
-            val newId = repository.insertBusiness(profile, auth, uid)
+            val newId = repository.insertBusiness(profile, effAuth, uid)
             val createdBiz = repository.getBusinessById(newId) ?: profile.copy(id = newId)
-            repository.erpHelper.ensureDefaultCashBankAccounts(newId, _deviceAuthInfo.value, uid)
+            val createdAuth = currentEffectiveAuth(createdBiz)
+            repository.erpHelper.ensureDefaultCashBankAccounts(newId, createdAuth, uid)
             val addedCount = autoPopulateTradeStockIfNeeded(createdBiz, forceAddMissing = true, showToast = false)
-            repository.erpHelper.recordAudit(newId, "CREATE_BUSINESS", "BUSINESS", newId, "", profile.name, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, uid)
+            repository.erpHelper.recordAudit(newId, "CREATE_BUSINESS", "BUSINESS", newId, "", profile.name, createdAuth, _erpConfig.value.activeStaffRole, uid)
             switchBusiness(newId)
             if (addedCount > 0) {
                 emitMessage("✨ '${createdBiz.name}' کے لیے $addedCount کاروباری آئٹمز خودکار شامل ہو گئے!")
@@ -652,15 +681,16 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateBusiness(business: BusinessProfile) {
-        if (!DeviceRegistrationManager.canDeviceManageBusiness(business, _deviceAuthInfo.value)) {
+        val effAuth = currentEffectiveAuth(business)
+        if (!DeviceRegistrationManager.canDeviceManageBusiness(business, effAuth)) {
             emitMessage("⛔ صرف اس کاروبار کا مین ایڈمن / بنانے والا ہی پروفائل تبدیل کر سکتا ہے")
             return
         }
         if (!ensurePermission(currentRoleProfile.value.canManageSettings, "update business profile")) return
         viewModelScope.launch {
             val uid = currentFirebaseUid()
-            repository.updateBusiness(business, _deviceAuthInfo.value, uid)
-            repository.erpHelper.recordAudit(business.id, "UPDATE_BUSINESS", "BUSINESS", business.id, "", business.name, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, uid)
+            repository.updateBusiness(business, effAuth, uid)
+            repository.erpHelper.recordAudit(business.id, "UPDATE_BUSINESS", "BUSINESS", business.id, "", business.name, effAuth, _erpConfig.value.activeStaffRole, uid)
             autoPopulateTradeStockIfNeeded(business, forceAddMissing = false, showToast = true)
             triggerCloudPush()
         }
@@ -668,13 +698,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteBusiness(id: Long) {
         val targetBiz = allBusinesses.value.find { it.id == id }
-        if (!DeviceRegistrationManager.canDeviceManageBusiness(targetBiz, _deviceAuthInfo.value)) {
+        val effAuth = currentEffectiveAuth(targetBiz)
+        if (!DeviceRegistrationManager.canDeviceManageBusiness(targetBiz, effAuth)) {
             emitMessage("⛔ صرف اس کاروبار کا مین ایڈمن / بنانے والا ہی کاروبار حذف کر سکتا ہے")
             return
         }
         if (!ensurePermission(currentRoleProfile.value.canManageSettings, "delete business")) return
         viewModelScope.launch {
-            repository.softDeleteBusiness(id, _deviceAuthInfo.value, currentFirebaseUid(), _erpConfig.value.activeStaffRole)
+            repository.softDeleteBusiness(id, effAuth, currentFirebaseUid(), _erpConfig.value.activeStaffRole)
             val remaining = repository.allBusinesses.first()
             val next = remaining.firstOrNull()?.id ?: 1L
             switchBusiness(next)
@@ -689,7 +720,8 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     ): Int {
         // Linked secondary/counter devices must NEVER auto-insert starter stock on the workspace;
         // they receive the primary admin's exact catalog via Cloud Sync unless the user explicitly taps Apply.
-        if (_deviceAuthInfo.value.isRegistered && !_deviceAuthInfo.value.isPrimaryAdmin && !forceAddMissing) {
+        val effAuth = currentEffectiveAuth(business)
+        if (effAuth.isRegistered && !effAuth.isPrimaryAdmin && !forceAddMissing) {
             return 0
         }
         val trade = BusinessStockCatalog.detectBusinessTrade(business.name, business.businessType)
@@ -717,10 +749,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             return 0
         }
 
-        val auth = _deviceAuthInfo.value
         val uid = currentFirebaseUid()
         starterItems.forEach { prod ->
-            repository.insertProduct(prod, auth, uid)
+            repository.insertProduct(prod, effAuth, uid)
         }
         bizPrefs.edit().putString(sigKey, trade.name).apply()
         if (showToast) {
@@ -755,7 +786,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             val biz = activeBusiness.value
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth(biz)
             val uid = currentFirebaseUid()
 
             if (alsoUpdateBusinessType) {
@@ -811,7 +842,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             val biz = activeBusiness.value
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth(biz)
             val uid = currentFirebaseUid()
             val cleanListName = targetStockListName.trim().ifBlank { "Main Stock" }
 
@@ -874,7 +905,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             result.onSuccess { suggestions ->
                 val normalizedExisting = existingNames.map { it.trim().lowercase() }.toMutableSet()
                 var insertedCount = 0
-                val auth = _deviceAuthInfo.value
+                val auth = currentEffectiveAuth(biz)
                 val uid = currentFirebaseUid()
                 suggestions.forEach { s ->
                     val norm = s.name.trim().lowercase()
@@ -923,7 +954,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             result.onSuccess { suggestions ->
                 val normalizedExisting = existingNames.map { it.trim().lowercase() }.toMutableSet()
                 var insertedCount = 0
-                val auth = _deviceAuthInfo.value
+                val auth = currentEffectiveAuth(biz)
                 val uid = currentFirebaseUid()
                 suggestions.forEach { s ->
                     val norm = s.name.trim().lowercase()
@@ -1309,13 +1340,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             }
             // CRITICAL: Backfill syncId on v2 -> v3 upgraded rows BEFORE any seeding or sync
             repository.backfillMissingSyncIds()
-            repository.autoResolveSafeConflicts(_deviceAuthInfo.value.isPrimaryAdmin)
+            repository.autoResolveSafeConflicts(currentEffectiveAuth().isPrimaryAdmin)
             repository.resetAllFailedToPending()
             // Scrub any legacy pre-bundled seed_* test customers/suppliers/txs/products & untouched placeholder banks on every update
             repository.cleanupLegacySeedTestData()
             val defBiz = repository.ensureDefaultBusiness()
             repository.erpHelper.ensureDefaultStaffRoles()
-            repository.erpHelper.ensureDefaultCashBankAccounts(defBiz.id, _deviceAuthInfo.value, currentFirebaseUid())
+            repository.erpHelper.ensureDefaultCashBankAccounts(defBiz.id, currentEffectiveAuth(defBiz), currentFirebaseUid())
             val existing = repository.allProducts.first()
             val initialSeedDone = bizPrefs.getBoolean("initial_seed_done", false)
             if (existing.isNotEmpty()) {
@@ -1326,7 +1357,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             }
             val currentBiz = repository.getBusinessById(_activeBusinessId.value) ?: defBiz
             autoPopulateTradeStockIfNeeded(currentBiz, forceAddMissing = false, showToast = false)
-            repository.erpHelper.ensureDefaultCashBankAccounts(_activeBusinessId.value, _deviceAuthInfo.value, currentFirebaseUid())
+            repository.erpHelper.ensureDefaultCashBankAccounts(_activeBusinessId.value, currentEffectiveAuth(currentBiz), currentFirebaseUid())
             refreshDeviceAuthState()
             AutoBackupManager.checkAndPerformScheduledBackup(application, repository)
             refreshAutoBackupState()
@@ -1408,10 +1439,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                                 return@launch
                             }
                             _offlineFallbackBanner.value = null
-                            repository.autoResolveSafeConflicts(_deviceAuthInfo.value.isPrimaryAdmin)
+                            repository.autoResolveSafeConflicts(currentEffectiveAuth().isPrimaryAdmin)
                             repository.resetAllFailedToPending()
                             val currentUser = try { Firebase.auth.currentUser } catch (_: Exception) { null }
-                            if (currentUser != null && _deviceAuthInfo.value.isRegistered && _deviceAuthInfo.value.workspaceId.isBlank()) {
+                            val rawCurAuth = _deviceAuthInfo.value
+                            if (currentUser != null && rawCurAuth.isRegistered &&
+                                (rawCurAuth.workspaceId.isBlank() ||
+                                    ((rawCurAuth.isPrimaryAdmin || rawCurAuth.hasOwnMainAccount) && rawCurAuth.ownWorkspaceId.isBlank()))
+                            ) {
                                 startCloudSessionIfReady(currentUser)
                             }
                             triggerCloudPush()
@@ -1486,11 +1521,11 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 val auth = _deviceAuthInfo.value
                 val vaultDirty = isCloudVaultUploadNeeded()
                 val cloudErr = cloudSyncRepository.syncError.value
-                val vaultErr = _lastDriveSyncError.value
+                val vaultErr = _cloudVaultError.value
                 val shouldRun = consecutiveFailures < 5 && AutoSyncPolicy.hasMoreSyncWork(
                     isOnline = _isOnline.value,
                     pendingFirestoreCount = pendingSyncCount.value,
-                    canWriteToCloud = auth.canWriteData,
+                    canWriteToCloud = auth.canWriteData || auth.hasOwnMainAccount,
                     hasFirebaseUser = user != null,
                     hasPendingCloudVaultChanges = vaultDirty,
                     failedFirestoreCount = failedSyncCount.value,
@@ -1511,11 +1546,11 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     val postAuth = _deviceAuthInfo.value
                     val postVaultDirty = isCloudVaultUploadNeeded()
                     val postCloudErr = cloudSyncRepository.syncError.value
-                    val postVaultErr = _lastDriveSyncError.value
+                    val postVaultErr = _cloudVaultError.value
                     val keepLooping = consecutiveFailures < 5 && AutoSyncPolicy.hasMoreSyncWork(
                         isOnline = _isOnline.value,
                         pendingFirestoreCount = pendingSyncCount.value,
-                        canWriteToCloud = postAuth.canWriteData,
+                        canWriteToCloud = postAuth.canWriteData || postAuth.hasOwnMainAccount,
                         hasFirebaseUser = postUser != null,
                         hasPendingCloudVaultChanges = postVaultDirty,
                         failedFirestoreCount = failedSyncCount.value,
@@ -1621,7 +1656,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 taxRatePercent = newSettings.taxRatePercent,
                 invoiceFooter = newSettings.invoiceFooter
             )
-            repository.updateBusiness(updated, _deviceAuthInfo.value, currentFirebaseUid())
+            repository.updateBusiness(updated, currentEffectiveAuth(curr), currentFirebaseUid())
             repository.saveSettings(newSettings)
             triggerCloudPush()
         }
@@ -1636,7 +1671,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun restoreTrashEntry(entry: TrashEntry) {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val allowed = if (auth.isPrimaryAdmin) {
             currentRoleProfile.value.canRecoverDeleted
         } else {
@@ -1658,7 +1693,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             }
             repository.erpHelper.recordAudit(
                 _activeBusinessId.value, "RESTORE_TRASH", entry.type.name, entry.localId,
-                "", entry.title, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid()
+                "", entry.title, auth, _erpConfig.value.activeStaffRole, currentFirebaseUid()
             )
             emitMessage("✅ '${entry.title}' کامیابی سے واپس (Recover) کر لیا گیا!")
             triggerCloudPush()
@@ -1666,7 +1701,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun purgeTrashEntry(entry: TrashEntry) {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val allowed = if (auth.isPrimaryAdmin) {
             currentRoleProfile.value.canRecoverDeleted
         } else {
@@ -1695,7 +1730,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun restoreTrashEntries(entries: List<TrashEntry>) {
         if (entries.isEmpty()) return
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val allowed = if (auth.isPrimaryAdmin) {
             currentRoleProfile.value.canRecoverDeleted
         } else {
@@ -1718,7 +1753,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun purgeTrashEntries(entries: List<TrashEntry>) {
         if (entries.isEmpty()) return
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val allowed = if (auth.isPrimaryAdmin) {
             currentRoleProfile.value.canRecoverDeleted
         } else {
@@ -1741,7 +1776,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun emptyRecycleBin() {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val allowed = if (auth.isPrimaryAdmin) {
             currentRoleProfile.value.canRecoverDeleted
         } else {
@@ -1816,7 +1851,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             val uid = currentFirebaseUid()
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth()
             val newId = repository.insertProduct(normalizedItem, auth, uid)
             if (normalizedItem.stockQuantity > 0) {
                 val bizSyncId = repository.getBusinessById(bizId)?.syncId ?: activeBusiness.value.syncId
@@ -1868,8 +1903,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             val uid = currentFirebaseUid()
-            repository.updateProduct(normalizedItem, _deviceAuthInfo.value, uid)
-            repository.erpHelper.recordAudit(bizId, "UPDATE_PRODUCT", "PRODUCT", normalizedItem.id, "", normalizedItem.name, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, uid)
+            val auth = currentEffectiveAuth()
+            repository.updateProduct(normalizedItem, auth, uid)
+            repository.erpHelper.recordAudit(bizId, "UPDATE_PRODUCT", "PRODUCT", normalizedItem.id, "", normalizedItem.name, auth, _erpConfig.value.activeStaffRole, uid)
             emitMessage("✅ Product '${normalizedItem.name}' updated.")
             triggerCloudPush()
         }
@@ -1879,7 +1915,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (!ensurePermission(currentRoleProfile.value.canEditStock, "archive products")) return
         viewModelScope.launch {
             val updated = item.copy(isArchived = !item.isArchived)
-            repository.updateProduct(updated, _deviceAuthInfo.value, currentFirebaseUid())
+            repository.updateProduct(updated, currentEffectiveAuth(), currentFirebaseUid())
             emitMessage(if (updated.isArchived) "📦 '${item.name}' archived" else "✅ '${item.name}' unarchived")
             triggerCloudPush()
         }
@@ -1888,8 +1924,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteProduct(item: ProductItem) {
         if (!ensurePermission(currentRoleProfile.value.canEditStock, "delete products")) return
         viewModelScope.launch {
-            repository.softDeleteProduct(item, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_PRODUCT", "PRODUCT", item.id, item.name, "Moved to Recycle Bin", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            val auth = currentEffectiveAuth()
+            repository.softDeleteProduct(item, auth, _erpConfig.value.activeStaffRole)
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_PRODUCT", "PRODUCT", item.id, item.name, "Moved to Recycle Bin", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 پروڈکٹ کو Recycle Bin میں منتقل کر دیا گیا")
             triggerCloudPush()
         }
@@ -1905,7 +1942,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     movementType = movementType,
                     note = note,
                     allowNegativeStock = _erpConfig.value.allowNegativeStock,
-                    auth = _deviceAuthInfo.value,
+                    auth = currentEffectiveAuth(),
                     actorRole = _erpConfig.value.activeStaffRole,
                     userId = currentFirebaseUid()
                 )
@@ -1925,7 +1962,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     targetBusinessId = targetBusinessId,
                     qty = qty,
                     note = note,
-                    auth = _deviceAuthInfo.value,
+                    auth = currentEffectiveAuth(),
                     actorRole = _erpConfig.value.activeStaffRole,
                     userId = currentFirebaseUid()
                 )
@@ -2129,7 +2166,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             else -> "Walk-in Customer"
         }
 
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val bizId = _activeBusinessId.value
         val roleName = _erpConfig.value.activeStaffRole
         val allowNeg = _erpConfig.value.allowNegativeStock
@@ -2231,7 +2268,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     saleId = saleId,
                     refundMode = refundMode,
                     reason = reason,
-                    auth = _deviceAuthInfo.value,
+                    auth = currentEffectiveAuth(),
                     actorRole = _erpConfig.value.activeStaffRole,
                     userId = currentFirebaseUid()
                 )
@@ -2247,7 +2284,8 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (!ensurePermission(currentRoleProfile.value.canSell, "delete bills")) return
         viewModelScope.launch {
             try {
-                repository.softDeleteSale(sale.id, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
+                val auth = currentEffectiveAuth()
+                repository.softDeleteSale(sale.id, auth, _erpConfig.value.activeStaffRole)
                 repository.erpHelper.recordAudit(
                     _activeBusinessId.value,
                     "DELETE_SALE",
@@ -2255,7 +2293,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     sale.id,
                     "${sale.invoiceNumber}: ${sale.grandTotal}",
                     "Moved to Recycle Bin",
-                    _deviceAuthInfo.value,
+                    auth,
                     _erpConfig.value.activeStaffRole,
                     currentFirebaseUid()
                 )
@@ -2307,8 +2345,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val bizId = _activeBusinessId.value
             val uid = currentFirebaseUid()
-            val id = repository.insertParty(party.copy(businessId = bizId), _deviceAuthInfo.value, uid)
-            repository.erpHelper.recordAudit(bizId, "ADD_PARTY", "PARTY", id, "", "${party.name} (${party.partyType})", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, uid)
+            val auth = currentEffectiveAuth()
+            val id = repository.insertParty(party.copy(businessId = bizId), auth, uid)
+            repository.erpHelper.recordAudit(bizId, "ADD_PARTY", "PARTY", id, "", "${party.name} (${party.partyType})", auth, _erpConfig.value.activeStaffRole, uid)
             triggerCloudPush()
         }
     }
@@ -2317,7 +2356,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (!ensurePermission(currentRoleProfile.value.canAdjustKhata, "update customers/suppliers")) return
         viewModelScope.launch {
             val bizId = _activeBusinessId.value
-            repository.updateParty(party.copy(businessId = bizId), _deviceAuthInfo.value, currentFirebaseUid())
+            repository.updateParty(party.copy(businessId = bizId), currentEffectiveAuth(), currentFirebaseUid())
             triggerCloudPush()
         }
     }
@@ -2325,11 +2364,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteParty(party: CustomerParty) {
         if (!ensurePermission(currentRoleProfile.value.canAdjustKhata, "delete customers/suppliers")) return
         viewModelScope.launch {
-            repository.softDeleteParty(party, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
+            val auth = currentEffectiveAuth()
+            repository.softDeleteParty(party, auth, _erpConfig.value.activeStaffRole)
             if (_selectedPartyIdForDetail.value == party.id) {
                 _selectedPartyIdForDetail.value = null
             }
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_PARTY", "PARTY", party.id, party.name, "Moved to Recycle Bin", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_PARTY", "PARTY", party.id, party.name, "Moved to Recycle Bin", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 '${party.name}' کو Recycle Bin میں منتقل کر دیا گیا")
             triggerCloudPush()
         }
@@ -2338,8 +2378,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteKhataTransaction(tx: KhataTransaction) {
         if (!ensurePermission(currentRoleProfile.value.canAdjustKhata, "delete khata entries")) return
         viewModelScope.launch {
-            repository.softDeleteKhataTransaction(tx.id, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_KHATA_TX", "KHATA", tx.id, "${tx.partyName}: ${tx.amount}", "Deleted", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            val auth = currentEffectiveAuth()
+            repository.softDeleteKhataTransaction(tx.id, auth, _erpConfig.value.activeStaffRole)
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_KHATA_TX", "KHATA", tx.id, "${tx.partyName}: ${tx.amount}", "Deleted", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 انٹری Recycle Bin میں منتقل ہو گئی (مین ایڈمن واپس لا سکتا ہے)")
             triggerCloudPush()
         }
@@ -2349,12 +2390,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (parties.isEmpty()) return
         if (!ensurePermission(currentRoleProfile.value.canAdjustKhata, "delete parties")) return
         viewModelScope.launch {
-            val count = repository.softDeletePartiesBatch(parties, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
+            val auth = currentEffectiveAuth()
+            val count = repository.softDeletePartiesBatch(parties, auth, _erpConfig.value.activeStaffRole)
             val deletedIds = parties.map { it.id }.toSet()
             if (_selectedPartyIdForDetail.value in deletedIds) {
                 _selectedPartyIdForDetail.value = null
             }
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_PARTY_BATCH", "PARTY", 0L, "", "$count parties moved to Recycle Bin", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_PARTY_BATCH", "PARTY", 0L, "", "$count parties moved to Recycle Bin", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 $count منتخب کسٹمرز/سپلائرز Recycle Bin میں منتقل کر دیے گئے")
             triggerCloudPush()
         }
@@ -2364,8 +2406,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (txs.isEmpty()) return
         if (!ensurePermission(currentRoleProfile.value.canAdjustKhata, "delete khata entries")) return
         viewModelScope.launch {
-            val count = repository.softDeleteKhataTransactionsBatch(txs.map { it.id }, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_KHATA_BATCH", "KHATA", 0L, "", "$count entries moved to Recycle Bin", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            val auth = currentEffectiveAuth()
+            val count = repository.softDeleteKhataTransactionsBatch(txs.map { it.id }, auth, _erpConfig.value.activeStaffRole)
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_KHATA_BATCH", "KHATA", 0L, "", "$count entries moved to Recycle Bin", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 $count کھاتہ انٹریاں Recycle Bin میں منتقل کر دی گئیں")
             triggerCloudPush()
         }
@@ -2384,7 +2427,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (!ensurePermission(currentRoleProfile.value.canAdjustKhata, "record khata entries")) return
         viewModelScope.launch {
             val type = if (isCreditGiven) KhataTransaction.TYPE_GAVE_CREDIT else KhataTransaction.TYPE_RECEIVED_PAYMENT
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth()
             val effectiveCollector = collectedBy.ifBlank {
                 if (auth.isPrimaryAdmin) "${auth.ownerName.ifBlank { "Admin" }} (Main)" else auth.deviceName
             }
@@ -2426,7 +2469,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 timestamp = timestamp,
                 attachmentUri = attachmentUri,
                 voiceNoteUri = voiceNoteUri,
-                auth = _deviceAuthInfo.value,
+                auth = currentEffectiveAuth(),
                 actorRole = _erpConfig.value.activeStaffRole,
                 userId = currentFirebaseUid()
             )
@@ -2482,7 +2525,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             val bizId = _activeBusinessId.value
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth()
             val uid = currentFirebaseUid()
             val normType = if (draft.partyType.uppercase().contains("SUPP")) {
                 CustomerParty.PARTY_TYPE_SUPPLIER
@@ -2556,7 +2599,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             try {
                 val bizId = _activeBusinessId.value
-                val auth = _deviceAuthInfo.value
+                val auth = currentEffectiveAuth()
                 val roleName = _erpConfig.value.activeStaffRole
                 val uid = currentFirebaseUid()
                 val safeQty = quantity.coerceAtLeast(1)
@@ -2648,7 +2691,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             try {
                 val bizId = _activeBusinessId.value
-                val auth = _deviceAuthInfo.value
+                val auth = currentEffectiveAuth()
                 val roleName = _erpConfig.value.activeStaffRole
                 val uid = currentFirebaseUid()
                 val total = MoneyMath.round2(validLines.sumOf { MoneyMath.lineTotal(it.quantity, it.unitRate) })
@@ -2742,7 +2785,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (cleanTitle.isEmpty()) return
         viewModelScope.launch {
             val bizId = _activeBusinessId.value
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth()
             val uid = currentFirebaseUid()
             val entry = DiaryEntry(
                 businessId = bizId,
@@ -2772,7 +2815,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun updateDiaryEntry(updated: DiaryEntry) {
         if (!ensureCanWrite()) return
         viewModelScope.launch {
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth()
             val uid = currentFirebaseUid()
             repository.updateDiaryEntry(updated, auth, uid)
             if (updated.isReminderEnabled && updated.reminderTimestamp != null && !updated.isCompleted && !updated.isDeleted) {
@@ -2791,7 +2834,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val nextCompleted = !entry.isCompleted
             val updated = entry.copy(isCompleted = nextCompleted)
-            repository.updateDiaryEntry(updated, _deviceAuthInfo.value, currentFirebaseUid())
+            repository.updateDiaryEntry(updated, currentEffectiveAuth(), currentFirebaseUid())
             if (nextCompleted) {
                 DiaryReminderScheduler.cancelReminder(getApplication(), entry.id)
             } else if (updated.isReminderEnabled && updated.reminderTimestamp != null) {
@@ -2804,9 +2847,10 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteDiaryEntry(entry: DiaryEntry) {
         if (!ensureCanWrite()) return
         viewModelScope.launch {
-            repository.softDeleteDiaryEntry(entry, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
+            val auth = currentEffectiveAuth()
+            repository.softDeleteDiaryEntry(entry, auth, _erpConfig.value.activeStaffRole)
             DiaryReminderScheduler.cancelReminder(getApplication(), entry.id)
-            repository.erpHelper.recordAudit(entry.businessId, "DELETE_DIARY", "DIARY", entry.id, entry.title, "", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            repository.erpHelper.recordAudit(entry.businessId, "DELETE_DIARY", "DIARY", entry.id, entry.title, "", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 ڈائری نوٹ Recycle Bin میں منتقل کر دیا گیا")
             triggerCloudPush()
         }
@@ -2823,7 +2867,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repository.erpHelper.insertExpenseWithCashBank(
                 expense = expense.copy(businessId = _activeBusinessId.value),
-                auth = _deviceAuthInfo.value,
+                auth = currentEffectiveAuth(),
                 actorRole = _erpConfig.value.activeStaffRole,
                 userId = currentFirebaseUid()
             )
@@ -2836,7 +2880,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repository.erpHelper.updateExpenseWithCashBank(
                 updated = expense.copy(businessId = _activeBusinessId.value),
-                auth = _deviceAuthInfo.value,
+                auth = currentEffectiveAuth(),
                 actorRole = _erpConfig.value.activeStaffRole,
                 userId = currentFirebaseUid()
             )
@@ -2848,8 +2892,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteExpense(expense: BusinessExpense) {
         if (!ensurePermission(currentRoleProfile.value.canEditExpense, "delete expenses")) return
         viewModelScope.launch {
-            repository.softDeleteExpense(expense, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole)
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_EXPENSE", "EXPENSE", expense.id, "${expense.category}: ${expense.amount}", "Deleted", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            val auth = currentEffectiveAuth()
+            repository.softDeleteExpense(expense, auth, _erpConfig.value.activeStaffRole)
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "DELETE_EXPENSE", "EXPENSE", expense.id, "${expense.category}: ${expense.amount}", "Deleted", auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("🗑 خرچہ Recycle Bin میں منتقل کر دیا گیا")
             triggerCloudPush()
         }
@@ -2939,7 +2984,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 repository.erpHelper.recordPurchaseInvoice(
                     purchase = pur,
                     items = items,
-                    auth = _deviceAuthInfo.value,
+                    auth = currentEffectiveAuth(),
                     actorRole = _erpConfig.value.activeStaffRole,
                     userId = currentFirebaseUid()
                 )
@@ -2959,7 +3004,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     purchaseId = purchaseId,
                     refundMode = refundMode,
                     reason = reason,
-                    auth = _deviceAuthInfo.value,
+                    auth = currentEffectiveAuth(),
                     actorRole = _erpConfig.value.activeStaffRole,
                     userId = currentFirebaseUid()
                 )
@@ -2976,7 +3021,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val bizId = _activeBusinessId.value
             val uid = currentFirebaseUid()
-            val auth = _deviceAuthInfo.value
+            val auth = currentEffectiveAuth()
             val acc = CashBankAccount(
                 businessId = bizId,
                 accountName = accountName.trim().ifBlank { "New Account" },
@@ -2992,7 +3037,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 createdByDeviceModel = DeleterAuditFormatter.resolveDeviceModel(auth)
             )
             val id = repository.insertCashBankAccount(acc)
-            repository.erpHelper.recordAudit(bizId, "ADD_ACCOUNT", "CASH_BANK", id, "", "${acc.accountName}: Rs $openingBalance", _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, uid)
+            repository.erpHelper.recordAudit(bizId, "ADD_ACCOUNT", "CASH_BANK", id, "", "${acc.accountName}: Rs $openingBalance", auth, _erpConfig.value.activeStaffRole, uid)
             emitMessage("✅ Account '${acc.accountName}' added.")
             triggerCloudPush()
         }
@@ -3008,7 +3053,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 amount = amount,
                 note = note,
                 isDailyClosing = isDailyClosing,
-                auth = _deviceAuthInfo.value,
+                auth = currentEffectiveAuth(),
                 actorRole = _erpConfig.value.activeStaffRole,
                 userId = currentFirebaseUid()
             )
@@ -3027,7 +3072,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     toAccountId = toAccountId,
                     amount = amount,
                     note = note,
-                    auth = _deviceAuthInfo.value,
+                    auth = currentEffectiveAuth(),
                     actorRole = _erpConfig.value.activeStaffRole,
                     userId = currentFirebaseUid()
                 )
@@ -3040,13 +3085,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateStaffRolePermission(role: StaffRoleProfile) {
-        if (_erpConfig.value.activeStaffRole != ErpConfig.ROLE_OWNER && !_deviceAuthInfo.value.isPrimaryAdmin) {
+        val auth = currentEffectiveAuth()
+        if (_erpConfig.value.activeStaffRole != ErpConfig.ROLE_OWNER && !auth.isPrimaryAdmin) {
             emitMessage("🔐 Only Owner can customize staff role permissions.")
             return
         }
         viewModelScope.launch {
             repository.saveStaffRole(role)
-            repository.erpHelper.recordAudit(_activeBusinessId.value, "UPDATE_ROLE_POLICY", "STAFF_ROLE", 0L, "", role.roleName, _deviceAuthInfo.value, _erpConfig.value.activeStaffRole, currentFirebaseUid())
+            repository.erpHelper.recordAudit(_activeBusinessId.value, "UPDATE_ROLE_POLICY", "STAFF_ROLE", 0L, "", role.roleName, auth, _erpConfig.value.activeStaffRole, currentFirebaseUid())
             emitMessage("✅ Role '${role.roleName}' permissions updated.")
         }
     }
@@ -3276,12 +3322,15 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 _isOnline.value = hasTransport
                 _internetReachable.value = reachable
                 updateConnectivityStatusFromState()
-                if (hasTransport && reachable && currentUser != null && _deviceAuthInfo.value.isRegistered) {
+                if (hasTransport && reachable && currentUser != null) {
                     val synced = performUnifiedSyncStep(forceCloudVaultUpload = true, isManual = true)
                     if (synced) {
-                        emitMessage("✅ One-Tap Backup مکمل ($sizeLabel) — Download/IPKBIZPRO اور Cloud/Drive پر محفوظ ہو گیا!")
+                        val driveAlsoSaved = DeviceRegistrationManager.getLastDriveSyncTime(app) > 0L && _lastDriveSyncError.value.isNullOrBlank()
+                        val cloudTargetLabel = if (driveAlsoSaved) "Cloud Vault + Google Drive" else "Cloud Vault (Firestore)"
+                        emitMessage("✅ One-Tap Backup مکمل ($sizeLabel) — Download/IPKBIZPRO اور $cloudTargetLabel پر محفوظ ہو گیا!")
                     } else {
-                        emitMessage("✅ مقامی بیک اپ محفوظ ($sizeLabel • Download/IPKBIZPRO) — کلاؤڈ بیک اپ انٹرنیٹ/اکاؤنٹ چیک پر ہو گا۔")
+                        val errHint = _cloudVaultError.value ?: cloudSyncRepository.syncError.value
+                        emitMessage("✅ مقامی بیک اپ محفوظ ($sizeLabel • Download/IPKBIZPRO)${if (!errHint.isNullOrBlank()) " — کلاؤڈ نوٹ: $errHint" else " — کلاؤڈ بیک اپ انٹرنیٹ چیک پر ہو گا۔"}")
                     }
                 } else {
                     emitMessage("✅ مقامی بیک اپ محفوظ ($sizeLabel • Download/IPKBIZPRO)!")
@@ -3558,7 +3607,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         val app = getApplication<Application>()
         val auth = DeviceRegistrationManager.getAuthInfo(app)
         _deviceAuthInfo.value = auth
-        _linkedDevices.value = DeviceRegistrationManager.cleanupDuplicateSelfDevices(app)
+        DeviceRegistrationManager.cleanupDuplicateSelfDevices(app)
         _pendingPairingRequest.value = DeviceRegistrationManager.getPendingPairingRequest(app)
         val fbEmail = try { Firebase.auth.currentUser?.email ?: "" } catch (_: Exception) { "" }
         if (fbEmail.isNotBlank() && auth.registeredGmail.isBlank()) {
@@ -3566,6 +3615,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
         val refreshedAuth = DeviceRegistrationManager.getAuthInfo(app)
         _deviceAuthInfo.value = refreshedAuth
+        val effAuth = currentEffectiveAuth()
+        _linkedDevices.value = if (effAuth.workspaceId.isNotBlank()) {
+            DeviceRegistrationManager.getLinkedDevicesForWorkspace(app, effAuth.workspaceId)
+        } else {
+            DeviceRegistrationManager.getLinkedDevices(app)
+        }
         _registeredGmail.value = refreshedAuth.registeredGmail.ifBlank { fbEmail }
         _originalAdminGmail.value = refreshedAuth.originalAdminGmail
         val rawDriveErr = DeviceRegistrationManager.getLastDriveSyncError(app)
@@ -3582,6 +3637,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         _isDriveAuthorized.value = persistedDriveAuth
         _autoDriveSyncEnabled.value = DeviceRegistrationManager.isAutoDriveSyncEnabled(app)
         _lastDriveSyncTime.value = DeviceRegistrationManager.getLastDriveSyncTime(app)
+        _lastCloudVaultSyncTime.value = syncMetaPrefs.getLong("vault_backup_ts", 0L)
         _lastDriveSyncError.value = persistedDriveErr
         _driveNeedsConsent.value = persistedDriveErr?.contains("Reconnect", ignoreCase = true) == true ||
             persistedDriveErr?.contains("permission needed", ignoreCase = true) == true ||
@@ -3623,6 +3679,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         _freeLocalModePreferred.value = false
         _forceShowAuthScreen.value = false
         _googleAuthDiagnostic.value = null
+        _cloudVaultError.value = null
         _lastDriveSyncError.value = null
         _driveNeedsConsent.value = false
         cloudSyncRepository.clearSyncError()
@@ -3630,6 +3687,58 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         startCloudSessionIfReady(user)
         CloudSyncWorker.enqueueImmediateOnNetwork(app)
         autoSyncWakeChannel.trySend(Unit)
+    }
+
+    fun signInWithEmailOrRegisterInCloud(
+        email: String,
+        password: String,
+        createAccount: Boolean,
+        onDone: (Result<FirebaseUser>) -> Unit = {}
+    ) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _googleAuthDiagnostic.value = null
+            _cloudVaultError.value = null
+            _isGoogleSignInInProgress.value = true
+            try {
+                val res = if (createAccount) {
+                    GoogleAuthHelper.signUpWithEmailPassword(app, email, password)
+                } else {
+                    GoogleAuthHelper.signInWithEmailPassword(app, email, password)
+                }
+                res.onSuccess { user ->
+                    onGoogleAuthCompleted(user)
+                    emitMessage(
+                        if (createAccount) {
+                            "✅ کلاؤڈ اکاؤنٹ (${user.email ?: email}) بن گیا! اب خودکار کلاؤڈ بیک اپ شروع ہو رہا ہے۔"
+                        } else {
+                            "✅ لاگ ان مکمل (${user.email ?: email})! اب کلاؤڈ بیک اپ اور سنک فعال ہیں۔"
+                        }
+                    )
+                    onDone(Result.success(user))
+                }.onFailure { err ->
+                    val diag = GoogleAuthHelper.diagnoseAuthError(err)
+                    _googleAuthDiagnostic.value = diag
+                    emitMessage("⚠️ ${diag.userMessage}")
+                    onDone(Result.failure(err))
+                }
+            } finally {
+                _isGoogleSignInInProgress.value = false
+            }
+        }
+    }
+
+    fun sendCloudPasswordResetEmail(email: String) {
+        viewModelScope.launch {
+            GoogleAuthHelper.sendPasswordReset(email)
+                .onSuccess {
+                    emitMessage("📧 Password reset لنک ${email.trim()} پر بھیج دیا گیا ہے")
+                }
+                .onFailure { err ->
+                    val diag = GoogleAuthHelper.diagnoseAuthError(err)
+                    emitMessage("⚠️ ${diag.userMessage}")
+                }
+        }
     }
 
     fun checkAppUpdatePolicy() {
@@ -3655,7 +3764,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         updateMessage: String,
         downloadUrl: String
     ) {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         if (!auth.isPrimaryAdmin) {
             emitMessage("⛔ صرف مین ایڈمن ہی ایپ اپڈیٹ پالیسی نافذ کر سکتا ہے")
             return
@@ -3689,7 +3798,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun isCloudVaultUploadNeeded(): Boolean {
         if (!_autoDriveSyncEnabled.value) return false
         val auth = _deviceAuthInfo.value
-        if (!auth.isRegistered || auth.workspaceId.isBlank() || !auth.canWriteData) return false
+        val canWriteAny = auth.canWriteData || auth.hasOwnMainAccount
+        val hasAnyWs = auth.workspaceId.isNotBlank() || auth.ownWorkspaceId.isNotBlank()
+        if (!auth.isRegistered || !hasAnyWs || !canWriteAny) return false
         val app = getApplication<Application>()
         val lastVaultTs = syncMetaPrefs.getLong("vault_backup_ts", 0L)
         val lastDriveTs = DeviceRegistrationManager.getLastDriveSyncTime(app)
@@ -3712,7 +3823,8 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         val app = getApplication<Application>()
         val auth = _deviceAuthInfo.value
         val user = try { Firebase.auth.currentUser } catch (_: Exception) { null }
-        if (user == null || !auth.isRegistered || !auth.canWriteData || !_autoDriveSyncEnabled.value || !_isOnline.value) {
+        val canWriteAny = auth.canWriteData || auth.hasOwnMainAccount
+        if (user == null || !auth.isRegistered || !canWriteAny || !_autoDriveSyncEnabled.value || !_isOnline.value) {
             return
         }
         if (_googleAuthDiagnostic.value?.kind == com.example.util.GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
@@ -3773,16 +3885,24 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             if (!auth.isRegistered) return@launch
 
             var wsId = auth.workspaceId
-            if (auth.isPrimaryAdmin) {
+            var ownWsId = auth.ownWorkspaceId.ifBlank { if (auth.isPrimaryAdmin) wsId else "" }
+            if (auth.isPrimaryAdmin || auth.hasOwnMainAccount) {
+                val ownBiz = repository.getAllBusinessesSnapshot().firstOrNull {
+                    !it.isDeleted && DeviceRegistrationManager.canDeviceManageBusiness(it, auth)
+                }
+                val effOwnAuth = DeviceRegistrationManager.effectiveAuthForBusiness(ownBiz, auth, app)
                 val res = cloudSyncRepository.ensureAdminWorkspace(
                     user = user,
-                    phone = auth.phoneNumber,
-                    ownerName = auth.ownerName,
-                    businessName = auth.businessName.ifBlank { activeBusiness.value.name },
-                    deviceId = auth.deviceId,
-                    deviceName = auth.deviceName
+                    phone = effOwnAuth.phoneNumber,
+                    ownerName = effOwnAuth.ownerName,
+                    businessName = ownBiz?.name?.ifBlank { effOwnAuth.businessName } ?: effOwnAuth.businessName,
+                    deviceId = effOwnAuth.deviceId,
+                    deviceName = effOwnAuth.deviceName
                 )
-                wsId = res.getOrNull() ?: wsId
+                ownWsId = res.getOrNull() ?: ownWsId
+                if (auth.isPrimaryAdmin && ownWsId.isNotBlank()) {
+                    wsId = ownWsId
+                }
                 refreshDeviceAuthState()
             }
 
@@ -3791,9 +3911,10 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 DeviceRegistrationManager.setPendingCloudVerification(app, false)
                 refreshDeviceAuthState()
             }
-            if (wsId.isNotBlank()) {
-                attachRealtimeListeners(wsId, user)
-                if (_isOnline.value && _autoDriveSyncEnabled.value && authAfter.canWriteData &&
+            if (wsId.isNotBlank() || ownWsId.isNotBlank()) {
+                attachRealtimeListeners(wsId.ifBlank { ownWsId }, user, ownWsId)
+                if (_isOnline.value && _autoDriveSyncEnabled.value &&
+                    (authAfter.canWriteData || authAfter.hasOwnMainAccount) &&
                     DeviceRegistrationManager.isDriveAuthorized(app)
                 ) {
                     ensureAutomaticDriveBackupAfterSignIn(allowConsentPrompt = false)
@@ -3803,16 +3924,28 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun attachRealtimeListeners(wsId: String, user: FirebaseUser) {
+    private fun attachRealtimeListeners(
+        wsId: String,
+        user: FirebaseUser,
+        ownWsId: String = _deviceAuthInfo.value.ownWorkspaceId
+    ) {
         cloudSyncRepository.startRealtimeSync(
             scope = viewModelScope,
             workspaceId = wsId,
+            ownWorkspaceId = ownWsId,
             user = user,
             onIncomingPairingRequests = { reqs ->
                 _incomingCloudRequests.value = reqs
             },
             onDevicesUpdated = { devs ->
-                _linkedDevices.value = devs
+                if (currentEffectiveAuth().workspaceId == wsId) {
+                    _linkedDevices.value = devs
+                }
+            },
+            onDevicesUpdatedForWorkspace = { updatedWsId, devs ->
+                if (currentEffectiveAuth().workspaceId == updatedWsId) {
+                    _linkedDevices.value = devs
+                }
             },
             onCurrentPermissionChanged = { newPerm ->
                 val prevPerm = _deviceAuthInfo.value.permissionMode
@@ -3886,6 +4019,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun clearGoogleAuthDiagnostic() {
         val app = getApplication<Application>()
         _googleAuthDiagnostic.value = null
+        _cloudVaultError.value = null
         _lastDriveSyncError.value = null
         _driveNeedsConsent.value = false
         hasAutoPromptedDriveThisSession = false
@@ -4121,7 +4255,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun restoreMasterFromCloudVault(
         onBackupDownloaded: (fileName: String, json: String) -> Unit
     ) {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         if (!auth.isPrimaryAdmin) {
             emitMessage("⛔ لنکڈ ڈیوائس صرف Save-Only کاپی بناتی ہے؛ مکمل Master Restore صرف Original Admin پر دستیاب ہے۔")
             return
@@ -4297,7 +4431,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         onNeedsConsent: (IntentSender) -> Unit,
         onBackupDownloaded: (fileName: String, json: String) -> Unit
     ) {
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         if (!auth.isPrimaryAdmin) {
             emitMessage("⛔ مکمل Master Drive Restore صرف Original Main Admin پر دستیاب ہے۔")
             return
@@ -4490,40 +4624,84 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             refreshDeviceAuthState()
         }
 
+        // Auto-complete local business registration if user signed in via Google/Email before onboarding finished
+        if (user != null && !DeviceRegistrationManager.getAuthInfo(app).isRegistered) {
+            val biz = activeBusiness.value
+            val s = settings.value
+            DeviceRegistrationManager.registerPrimaryDevice(
+                context = app,
+                phone = biz.phone.ifBlank { s.phone },
+                ownerName = biz.ownerName.ifBlank { s.ownerName }.ifBlank { user.displayName ?: "Owner" },
+                businessName = biz.name.ifBlank { s.shopName }.ifBlank { "IPKbizpro" },
+                ownerUid = user.uid,
+                registeredGmail = user.email ?: ""
+            )
+            refreshDeviceAuthState()
+        }
+
         val auth = DeviceRegistrationManager.getAuthInfo(app)
         var firestoreOk = true
         var vaultOk = true
         var wsId = auth.workspaceId
+        var ownWsId = auth.ownWorkspaceId.ifBlank { if (auth.isPrimaryAdmin) wsId else "" }
 
         scheduleRollingPublicBackup()
 
         // Step A: Attempt Cloud Two-Way Sync if online & signed in
         if (_isOnline.value && user != null && auth.isRegistered) {
-            if (wsId.isBlank() && auth.isPrimaryAdmin) {
+            if ((auth.isPrimaryAdmin || auth.hasOwnMainAccount) && ownWsId.isBlank()) {
+                val ownBiz = repository.getAllBusinessesSnapshot().firstOrNull {
+                    !it.isDeleted && DeviceRegistrationManager.canDeviceManageBusiness(it, auth)
+                }
+                val effOwnAuth = DeviceRegistrationManager.effectiveAuthForBusiness(ownBiz, auth, app)
                 val res = cloudSyncRepository.ensureAdminWorkspace(
                     user = user,
-                    phone = auth.phoneNumber,
-                    ownerName = auth.ownerName,
-                    businessName = auth.businessName.ifBlank { activeBusiness.value.name },
-                    deviceId = auth.deviceId,
-                    deviceName = auth.deviceName
+                    phone = effOwnAuth.phoneNumber,
+                    ownerName = effOwnAuth.ownerName,
+                    businessName = ownBiz?.name?.ifBlank { effOwnAuth.businessName } ?: effOwnAuth.businessName,
+                    deviceId = effOwnAuth.deviceId,
+                    deviceName = effOwnAuth.deviceName
                 )
-                wsId = res.getOrNull() ?: ""
+                ownWsId = res.getOrNull() ?: ""
+                if (auth.isPrimaryAdmin && ownWsId.isNotBlank()) {
+                    wsId = ownWsId
+                }
                 refreshDeviceAuthState()
-                if (wsId.isNotBlank()) {
-                    attachRealtimeListeners(wsId, user)
-                }
             }
-            if (wsId.isNotBlank()) {
-                if (!cloudSyncRepository.hasActiveListeners()) {
-                    attachRealtimeListeners(wsId, user)
-                }
-                repository.autoResolveSafeConflicts(auth.isPrimaryAdmin)
+            val linkedWsId = wsId.takeIf { it.isNotBlank() && it != ownWsId }.orEmpty()
+            val primaryListenerWs = linkedWsId.ifBlank { ownWsId }
+            if (primaryListenerWs.isNotBlank() && !cloudSyncRepository.hasActiveListeners()) {
+                attachRealtimeListeners(primaryListenerWs, user, ownWsId)
+            }
+            if (linkedWsId.isNotBlank() || ownWsId.isNotBlank()) {
+                repository.autoResolveSafeConflicts(currentEffectiveAuth().isPrimaryAdmin)
                 repository.resetAllFailedToPending()
-                firestoreOk = cloudSyncRepository.pushPendingChanges(wsId, user.uid)
-                if (isManual || !auth.isPrimaryAdmin) {
-                    cloudSyncRepository.pullAllWorkspaceCollections(wsId, user.uid)
+
+                var linkedOk = true
+                if (linkedWsId.isNotBlank()) {
+                    linkedOk = cloudSyncRepository.pushPendingChanges(
+                        workspaceId = linkedWsId,
+                        currentUid = user.uid,
+                        forceSecondaryMode = true
+                    )
+                    if (isManual || !auth.isPrimaryAdmin) {
+                        cloudSyncRepository.pullAllWorkspaceCollections(linkedWsId, user.uid)
+                    }
                 }
+
+                var ownOk = true
+                if (ownWsId.isNotBlank()) {
+                    ownOk = cloudSyncRepository.pushPendingChanges(
+                        workspaceId = ownWsId,
+                        currentUid = user.uid,
+                        forceSecondaryMode = false
+                    )
+                    if (isManual || DeviceRegistrationManager.getLinkedDevicesForWorkspace(app, ownWsId).size > 1) {
+                        cloudSyncRepository.pullAllWorkspaceCollections(ownWsId, user.uid)
+                    }
+                }
+
+                firestoreOk = linkedOk && ownOk
                 if (firestoreOk && pendingSyncCount.value == 0) {
                     cloudSyncRepository.markSyncedIfClean()
                 }
@@ -4550,7 +4728,6 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             cloudSyncRepository.syncState.value == CloudSyncState.OFFLINE
 
         if (isOfflineAfterStepA) {
-            // Step B & C: Internet unavailable/timed out -> immediately search LAN peers & set clear status message
             _internetReachable.value = false
             _isDriveSyncing.value = false
             cloudSyncRepository.markOffline()
@@ -4558,41 +4735,53 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             return@withLock false
         }
 
-        // Step A succeeded or reached Cloud -> reset offline banner
         if (firestoreOk) {
             _internetReachable.value = true
             _offlineFallbackBanner.value = null
         }
 
-        // 2. Zero-OAuth Cloud Vault Snapshot Backup (Gmail-tagged inside Firestore — bounded with timeout & try/finally)
-        if (user != null && auth.isRegistered && wsId.isNotBlank() && auth.canWriteData &&
+        val vaultWsId = ownWsId.ifBlank { if (auth.canWriteData) wsId else "" }
+        val vaultAuth = if (ownWsId.isNotBlank()) {
+            val ownBiz = repository.getAllBusinessesSnapshot().firstOrNull {
+                !it.isDeleted && DeviceRegistrationManager.canDeviceManageBusiness(it, auth)
+            }
+            DeviceRegistrationManager.effectiveAuthForBusiness(ownBiz, auth, app)
+        } else {
+            auth
+        }
+
+        // 2. Zero-OAuth Cloud Vault Snapshot Backup (Gmail/Email-tagged inside Firestore — bounded with timeout & REST fallback)
+        if (user != null && auth.isRegistered && vaultWsId.isNotBlank() && vaultAuth.canWriteData &&
             (_autoDriveSyncEnabled.value || forceCloudVaultUpload)
         ) {
             _isDriveSyncing.value = true
             try {
                 val content = repository.createBackupContent()
                 val uploadRes = cloudSyncRepository.uploadCloudVaultBackup(
-                    workspaceId = wsId,
+                    workspaceId = vaultWsId,
                     currentUid = user.uid,
-                    auth = auth,
+                    auth = vaultAuth,
                     content = content,
                     forceUpload = forceCloudVaultUpload
                 )
                 uploadRes.onSuccess {
                     _internetReachable.value = true
+                    val vaultTs = syncMetaPrefs.getLong("vault_backup_ts", System.currentTimeMillis())
+                    _lastCloudVaultSyncTime.value = vaultTs
+                    _cloudVaultError.value = null
                     vaultOk = true
                 }.onFailure { err ->
                     val msg = err.localizedMessage ?: "Cloud Vault upload failed"
-                    _lastDriveSyncError.value = msg
+                    _cloudVaultError.value = msg
                     vaultOk = false
                 }
-                // 3. Server Escrow Fallback Vault sync (Gmail-keyed encrypted-path recovery vault)
-                val emailForEscrow = user.email?.takeIf { it.isNotBlank() } ?: auth.registeredGmail
+                // 3. Server Escrow Fallback Vault sync (Email-keyed recovery vault)
+                val emailForEscrow = user.email?.takeIf { it.isNotBlank() } ?: vaultAuth.registeredGmail
                 if (emailForEscrow.isNotBlank()) {
                     val escrowRes = cloudSyncRepository.uploadEscrowRecoveryVault(
                         ownerGmail = emailForEscrow,
-                        workspaceId = wsId,
-                        businessName = activeBusiness.value.name,
+                        workspaceId = vaultWsId,
+                        businessName = vaultAuth.businessName.ifBlank { activeBusiness.value.name },
                         content = content
                     )
                     if (escrowRes.isSuccess) {
@@ -4601,7 +4790,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         _lastEscrowSyncTime.value = ts
                     }
                 }
-                // 4. Optional Google Drive v3 backup (only runs automatically if user already authorized Drive manually)
+                // 4. Optional Google Drive v3 backup (never blocks Cloud Vault / Escrow success)
                 if (DeviceRegistrationManager.isDriveAuthorized(app) &&
                     !_driveNeedsConsent.value &&
                     !CloudSyncErrorClassifier.isNonRetryableErrorMessage(_lastDriveSyncError.value) &&
@@ -4680,7 +4869,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val fallback = runOfflineLanFallbackAndUpdateStatus(isManual = true)
                 val msg = if (currentUser == null && hasTransport && reachableNow) {
-                    "ℹ️ Free Local Mode فعال ہے • مقامی بیک اپ Download/IPKBIZPRO میں محفوظ ہے (کلاؤڈ اور Drive کے لیے Connect Gmail استعمال کریں)"
+                    "ℹ️ Free Local Mode فعال ہے • مقامی بیک اپ Download/IPKBIZPRO میں محفوظ ہے (کلاؤڈ بیک اپ کے لیے نیچے Google یا Email سے لاگ ان کریں)"
                 } else {
                     "📴 ${fallback.headline} • مقامی بیک اپ Download/IPKBIZPRO میں محفوظ ہے"
                 }
@@ -4693,10 +4882,10 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             autoSyncWakeChannel.trySend(Unit)
             val stateAfter = cloudSyncRepository.syncState.value
             val fallbackMsg = _offlineFallbackBanner.value
-            val err = cloudSyncRepository.syncError.value ?: _lastDriveSyncError.value
+            val err = _cloudVaultError.value ?: cloudSyncRepository.syncError.value ?: _lastDriveSyncError.value
             emitMessage(
                 when {
-                    ok -> "✅ کلاؤڈ ریکارڈز، والٹ اور مقامی بیک اپ کامیابی سے سنک ہو گئے!"
+                    ok -> "✅ کلاؤڈ ریکارڈز، کلاؤڈ والٹ اور فون بیک اپ کامیابی سے محفوظ ہو گئے!"
                     stateAfter == CloudSyncState.OFFLINE && !fallbackMsg.isNullOrBlank() -> "📴 $fallbackMsg"
                     else -> "⚠️ سنک مکمل نہ ہو سکا: ${err ?: "دوبارہ کوشش ہو گی"}"
                 }
@@ -4712,6 +4901,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val app = getApplication<Application>()
             cloudSyncRepository.clearSyncError()
+            _cloudVaultError.value = null
             _lastDriveSyncError.value = null
             _googleAuthDiagnostic.value = null
             DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
@@ -4758,11 +4948,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     private var activeOtpWasCloudBacked: Boolean = false
 
     fun canManageActiveBusiness(): Boolean =
-        DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, _deviceAuthInfo.value)
+        DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, currentEffectiveAuth())
 
     fun ensureMultiDeviceInviteReady(permissionMode: String) {
-        val auth = _deviceAuthInfo.value
-        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, auth)) return
+        val activeBiz = activeBusiness.value
+        val auth = currentEffectiveAuth(activeBiz)
+        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBiz, auth)) return
         val user = try { Firebase.auth.currentUser } catch (_: Exception) { null }
         val current = _activeShareableOtp.value
         val now = System.currentTimeMillis()
@@ -4778,8 +4969,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun generateShareableLinkOtp(permissionMode: String) {
-        val auth = _deviceAuthInfo.value
         val activeBiz = activeBusiness.value
+        val rawAuth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth(activeBiz)
         if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBiz, auth)) {
             emitMessage("⛔ صرف اس کاروبار کا مین ایڈمن / بنانے والا ہی لنک OTP بنا سکتا ہے")
             return
@@ -4818,14 +5010,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                var wsId = auth.ownWorkspaceId.ifBlank { auth.workspaceId }
+                var wsId = rawAuth.ownWorkspaceId.ifBlank { auth.workspaceId }
                 if (wsId.isBlank() || wsId.length < 6 || !cloudSyncRepository.isWorkspaceVerifiedOnServer(wsId)) {
                     val ensureRes = cloudSyncRepository.ensureAdminWorkspace(
                         user = user,
                         phone = auth.phoneNumber,
                         ownerName = auth.ownerName,
                         businessName = activeBiz.name.ifBlank { auth.businessName },
-                        deviceId = auth.ownDeviceId.ifBlank { auth.deviceId },
+                        deviceId = rawAuth.ownDeviceId.ifBlank { auth.deviceId },
                         deviceName = auth.deviceName
                     )
                     wsId = ensureRes.getOrNull() ?: ""
@@ -4872,7 +5064,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                             phone = auth.phoneNumber,
                             ownerName = auth.ownerName,
                             businessName = activeBiz.name.ifBlank { auth.businessName },
-                            deviceId = auth.ownDeviceId.ifBlank { auth.deviceId },
+                            deviceId = rawAuth.ownDeviceId.ifBlank { auth.deviceId },
                             deviceName = auth.deviceName
                         ).getOrNull()
                         refreshDeviceAuthState()
@@ -4917,6 +5109,19 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private suspend fun switchToNewlyLinkedBusiness(businessSyncId: String, fallbackName: String) {
+        val refreshedAuth = DeviceRegistrationManager.getAuthInfo(getApplication())
+        val all = repository.getAllBusinessesSnapshot().filter { !it.isDeleted && !it.isArchived }
+        val target = when {
+            businessSyncId.isNotBlank() -> all.firstOrNull { it.syncId == businessSyncId }
+            else -> all.firstOrNull { !DeviceRegistrationManager.canDeviceManageBusiness(it, refreshedAuth) }
+                ?: all.firstOrNull { fallbackName.isNotBlank() && it.name.equals(fallbackName, ignoreCase = true) }
+        }
+        if (target != null && target.id != _activeBusinessId.value) {
+            switchBusiness(target.id)
+        }
+    }
+
     fun linkDeviceWithDirectOtp(
         enteredOtpOrToken: String,
         deviceName: String,
@@ -4926,6 +5131,15 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         val code = enteredOtpOrToken.trim()
         if (code.isBlank()) {
             onResult(Result.failure(IllegalArgumentException("برائے مہربانی 6 ہندسوں کا OTP یا QR کوڈ درج کریں")))
+            return
+        }
+        val stripped = code.removePrefix("IPKQR|").removePrefix("link_").trim()
+        val ownActiveOtp = _activeShareableOtp.value?.otpCode?.trim().orEmpty()
+        val ownActiveQr = _activeQrInviteToken.value?.trim().orEmpty()
+        if ((ownActiveOtp.isNotBlank() && stripped == ownActiveOtp) ||
+            (ownActiveQr.isNotBlank() && code == ownActiveQr)
+        ) {
+            onResult(Result.failure(IllegalStateException("Self-pairing blocked: آپ اپنا ہی بنایا ہوا QR یا OTP کوڈ اسی ڈیوائس پر استعمال نہیں کر سکتے۔")))
             return
         }
         val cleanStaff = staffUserName.trim()
@@ -4955,19 +5169,25 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     scheduleRollingPublicBackup()
                     refreshDeviceAuthState()
                     startCloudSessionIfReady(user)
+                    switchToNewlyLinkedBusiness(info.businessSyncId, info.businessName)
                     onResult(Result.success("✅ '${info.businessName}' سے کامیابی سے لنک اور ابتدائی بیک اپ سنک ہو گیا!"))
                     return@launch
                 } else {
                     cloudFailure = cloudRes.exceptionOrNull()
                 }
             }
-            // Local / SMS OTP verification fallback
-            val stripped = code.removePrefix("IPKQR|").removePrefix("link_").trim()
-            val localOk = verifyAndLinkSecondaryDevice(
-                phoneNumber = _deviceAuthInfo.value.phoneNumber,
-                enteredOtp = stripped,
-                deviceName = deviceName
-            )
+            // Local / SMS OTP verification fallback ONLY when an actual local pending pairing request exists
+            val hasPendingLocalReq = DeviceRegistrationManager.getPendingPairingRequest(getApplication()) != null
+            val cloudMsg = cloudFailure?.message.orEmpty()
+            val localOk = if (hasPendingLocalReq && !cloudMsg.contains("Self-pairing", ignoreCase = true)) {
+                verifyAndLinkSecondaryDevice(
+                    phoneNumber = _deviceAuthInfo.value.phoneNumber,
+                    enteredOtp = stripped,
+                    deviceName = deviceName
+                )
+            } else {
+                false
+            }
             if (localOk) {
                 if (cleanStaff.isNotBlank()) {
                     DeviceRegistrationManager.setRegisteredUserName(getApplication(), cleanStaff)
@@ -4976,9 +5196,9 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 onResult(Result.success("✅ ڈیوائس لنک ہو گئی!"))
             } else {
                 val hint = when {
-                    user == null -> "کوڈ غلط ہے یا انٹرنیٹ لنکنگ کے لیے Google Sign-In کریں۔"
                     cloudFailure != null -> cloudFailure.localizedMessage
                         ?: "غلط یا پرانا OTP کوڈ۔ نیا آن لائن کوڈ مین موبائل سے حاصل کریں۔"
+                    user == null -> "کوڈ غلط ہے یا انٹرنیٹ لنکنگ کے لیے Google Sign-In کریں۔"
                     else -> "غلط یا پرانا OTP کوڈ۔ نیا کوڈ مین موبائل سے حاصل کریں۔"
                 }
                 onResult(Result.failure(IllegalStateException(hint)))
@@ -5016,6 +5236,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 scheduleRollingPublicBackup()
                 refreshDeviceAuthState()
                 startCloudSessionIfReady(user)
+                switchToNewlyLinkedBusiness(info.businessSyncId, info.businessName)
             }
             onResult(res)
         }
@@ -5077,6 +5298,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 scheduleRollingPublicBackup()
                 refreshDeviceAuthState()
                 startCloudSessionIfReady(user)
+                switchToNewlyLinkedBusiness(info.businessSyncId, info.businessName)
             }
             onResult(res)
         }
@@ -5086,8 +5308,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         request: PairingRequest,
         permissionMode: String
     ) {
-        val currentDevId = _deviceAuthInfo.value.deviceId.trim()
-        if (request.requesterDeviceId.isNotBlank() && request.requesterDeviceId.trim() == currentDevId) {
+        val rawAuth = _deviceAuthInfo.value
+        val currentDevId = rawAuth.deviceId.trim()
+        val ownDevId = rawAuth.ownDeviceId.trim()
+        if (request.requesterDeviceId.isNotBlank() &&
+            (request.requesterDeviceId.trim() == currentDevId ||
+                (ownDevId.isNotBlank() && request.requesterDeviceId.trim() == ownDevId))
+        ) {
             emitMessage("⛔ Self-pairing blocked: آپ اپنی ہی ڈیوائس کی درخواست منظور نہیں کر سکتے۔")
             return
         }
@@ -5096,12 +5323,16 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         } catch (_: Exception) {
             null
         } ?: return
+        val ownBiz = allBusinesses.value.firstOrNull {
+            !it.isDeleted && DeviceRegistrationManager.canDeviceManageBusiness(it, rawAuth)
+        } ?: activeBusiness.value
         viewModelScope.launch {
             val res = cloudSyncRepository.approvePairingRequestWithOtp(
                 request = request,
                 adminUid = user.uid,
-                businessName = activeBusiness.value.name,
-                grantedPermission = permissionMode
+                businessName = ownBiz.name,
+                grantedPermission = permissionMode,
+                businessSyncId = ownBiz.syncId
             )
             res.onSuccess { otp ->
                 _approvedOtpToDisplay.value = Pair(request.copy(grantedPermission = permissionMode), otp)
@@ -5120,11 +5351,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleLinkedDevicePermission(device: LinkedDeviceInfo, newPermissionMode: String) {
-        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, _deviceAuthInfo.value)) {
+        val effAuth = currentEffectiveAuth()
+        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, effAuth)) {
             emitMessage("⛔ صرف اس کاروبار کا مین ایڈمن ہی ڈیوائس کی اجازت بدل سکتا ہے")
             return
         }
-        val wsId = _deviceAuthInfo.value.workspaceId
+        val wsId = effAuth.workspaceId
         if (wsId.isBlank()) {
             DeviceRegistrationManager.updateLinkedDevicePermission(getApplication(), device.deviceId, newPermissionMode)
             refreshDeviceAuthState()
@@ -5143,7 +5375,8 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleLinkedDeviceRestorePermission(device: LinkedDeviceInfo, allowRestore: Boolean) {
-        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, _deviceAuthInfo.value)) {
+        val effAuth = currentEffectiveAuth()
+        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, effAuth)) {
             emitMessage("⛔ صرف اس کاروبار کا مین ایڈمن ہی Recycle Bin Restore کی اجازت دے سکتا ہے")
             return
         }
@@ -5151,7 +5384,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             emitMessage("⚠️ Restore اجازت کے لیے پہلے ڈیوائس کو Read & Write پر سیٹ کریں")
             return
         }
-        val wsId = _deviceAuthInfo.value.workspaceId
+        val wsId = effAuth.workspaceId
         if (wsId.isBlank()) {
             DeviceRegistrationManager.updateLinkedDeviceRestorePermission(getApplication(), device.deviceId, allowRestore)
             refreshDeviceAuthState()
@@ -5176,7 +5409,8 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleLinkedDevicePermanentDeletePermission(device: LinkedDeviceInfo, allowPermanentDelete: Boolean) {
-        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, _deviceAuthInfo.value)) {
+        val effAuth = currentEffectiveAuth()
+        if (!DeviceRegistrationManager.canDeviceManageBusiness(activeBusiness.value, effAuth)) {
             emitMessage("⛔ صرف اس کاروبار کا مین ایڈمن ہی مستقل ڈیلیٹ (Permanent Delete) کی اجازت دے سکتا ہے")
             return
         }
@@ -5184,7 +5418,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             emitMessage("⚠️ Permanent Delete اجازت کے لیے پہلے ڈیوائس کو Read & Write پر سیٹ کریں")
             return
         }
-        val wsId = _deviceAuthInfo.value.workspaceId
+        val wsId = effAuth.workspaceId
         if (wsId.isBlank()) {
             DeviceRegistrationManager.updateLinkedDevicePermanentDeletePermission(getApplication(), device.deviceId, allowPermanentDelete)
             refreshDeviceAuthState()
@@ -5445,17 +5679,22 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         deviceName: String,
         staffUserName: String
     ): Result<String> {
+        val app = getApplication<Application>()
         val currentAuth = _deviceAuthInfo.value
-        val ownDigits = OfflineSmsPairingCodec.normalizePhoneDigits(
-            currentAuth.phoneNumber.ifBlank { activeBusiness.value.phone }
-        )
-        val targetDigits = OfflineSmsPairingCodec.normalizePhoneDigits(mainPhone)
-        if (currentAuth.isPrimaryAdmin && ownDigits.isNotBlank() && ownDigits == targetDigits) {
+        val ownBiz = allBusinesses.value.firstOrNull {
+            !it.isDeleted && DeviceRegistrationManager.canDeviceManageBusiness(it, currentAuth)
+        }
+        val effOwnPhone = DeviceRegistrationManager.effectiveAuthForBusiness(ownBiz, currentAuth, app).phoneNumber
+        if (DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = currentAuth,
+                targetPhoneNumber = mainPhone,
+                ownActivePhoneFallback = effOwnPhone.ifBlank { ownBiz?.phone.orEmpty() }
+            )
+        ) {
             return Result.failure(
                 IllegalStateException("Self-pairing blocked: آپ اپنے ہی Main Admin نمبر پر 2nd device کوڈ منظور نہیں کر سکتے۔")
             )
         }
-        val app = getApplication<Application>()
         val ver = when (
             val outcome = OfflineSmsPairingCodec.verifyOfflineApprovalWithGuard(
                 context = app,
@@ -5491,14 +5730,16 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         val firebaseUser = try { Firebase.auth.currentUser } catch (_: Exception) { null }
         val cleanDevName = deviceName.trim().ifBlank { "Counter Phone" }
         val cleanStaff = staffUserName.trim().ifBlank { cleanDevName }
-        val hadOwnMain = currentAuth.hasOwnMainAccount
+        val hadOwnMain = currentAuth.hasOwnMainAccount || currentAuth.isPrimaryAdmin
+        val ownDevId = currentAuth.ownDeviceId.ifBlank { currentAuth.deviceId }
+        val targetWorkspaceForLink = if (hadOwnMain) "" else currentAuth.workspaceId
         val auth = DeviceRegistrationManager.registerSecondaryDevice(
             context = app,
             phone = mainPhone.trim(),
             deviceName = cleanDevName,
             ownerName = "Counter Staff",
-            businessName = activeBusiness.value.name,
-            workspaceId = currentAuth.workspaceId,
+            businessName = "Linked Business",
+            workspaceId = targetWorkspaceForLink,
             permissionMode = ver,
             registeredGmail = firebaseUser?.email ?: "",
             staffUserName = cleanStaff
@@ -5507,8 +5748,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         DeviceRegistrationManager.setPendingCloudVerification(app, !cloudReadyNow)
         DeviceRegistrationManager.setRegisteredUserName(app, cleanStaff)
         _deviceAuthInfo.value = DeviceRegistrationManager.getAuthInfo(app)
-        if (!hadOwnMain) {
-            viewModelScope.launch {
+        viewModelScope.launch {
+            if (hadOwnMain) {
+                repository.stampOwnBusinessesWithDeviceId(
+                    ownDeviceId = ownDevId,
+                    excludedSyncIds = _deviceAuthInfo.value.linkedBusinessSyncIds
+                )
+            } else {
                 repository.prepareSecondaryDeviceForSharedWorkspace()
             }
         }
@@ -5531,16 +5777,21 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         phoneNumber: String,
         deviceName: String
     ): PairingRequest? {
+        val app = getApplication<Application>()
         val currentAuth = _deviceAuthInfo.value
-        if (currentAuth.isPrimaryAdmin &&
-            OfflineSmsPairingCodec.normalizePhoneDigits(currentAuth.phoneNumber) ==
-            OfflineSmsPairingCodec.normalizePhoneDigits(phoneNumber) &&
-            currentAuth.phoneNumber.isNotBlank()
+        val ownBiz = allBusinesses.value.firstOrNull {
+            !it.isDeleted && DeviceRegistrationManager.canDeviceManageBusiness(it, currentAuth)
+        }
+        val effOwnPhone = DeviceRegistrationManager.effectiveAuthForBusiness(ownBiz, currentAuth, app).phoneNumber
+        if (DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = currentAuth,
+                targetPhoneNumber = phoneNumber,
+                ownActivePhoneFallback = effOwnPhone
+            )
         ) {
             emitMessage("⛔ Self-pairing blocked: آپ اپنے ہی Main Admin نمبر پر لنک درخواست نہیں بھیج سکتے۔")
             return null
         }
-        val app = getApplication<Application>()
         val request = DeviceRegistrationManager.createPairingRequest(app, deviceName, phoneNumber)
         _pendingPairingRequest.value = request
         _pairingOtpResult.value = request.otpCode
@@ -5558,27 +5809,39 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (cleanOtp.length != 6 || !cleanOtp.all { it.isDigit() }) {
             return false
         }
-        if (currentAuth.isPrimaryAdmin) {
-            emitMessage("⛔ Self-pairing blocked: مین ایڈمن ڈیوائس خود کو 2nd device کے طور پر لنک نہیں کر سکتی۔")
+        val pending = DeviceRegistrationManager.getPendingPairingRequest(app) ?: return false
+        val ownDevId = currentAuth.ownDeviceId.ifBlank { currentAuth.deviceId }
+        val isSelfRequest = pending.requesterDeviceId.isNotBlank() &&
+            (pending.requesterDeviceId == currentAuth.deviceId || pending.requesterDeviceId == ownDevId)
+        if (isSelfRequest) {
+            emitMessage("⛔ Self-pairing blocked: آپ اپنی ہی ڈیوائس کی درخواست پر خود کو لنک نہیں کر سکتے۔")
             return false
         }
-        val pending = DeviceRegistrationManager.getPendingPairingRequest(app) ?: return false
         val isOtpValid = pending.status != PairingRequest.STATUS_REJECTED &&
-            pending.otpCode == cleanOtp &&
-            pending.requesterDeviceId != currentAuth.deviceId
+            pending.otpCode == cleanOtp
 
         if (isOtpValid) {
             val perm = pending.grantedPermission
+            val hadOwnMain = currentAuth.hasOwnMainAccount || currentAuth.isPrimaryAdmin
+            val targetWs = if (hadOwnMain) "" else currentAuth.workspaceId
             val auth = DeviceRegistrationManager.registerSecondaryDevice(
                 context = app,
                 phone = phoneNumber,
                 deviceName = deviceName,
                 ownerName = "Counter Staff",
-                businessName = activeBusiness.value.name,
-                workspaceId = currentAuth.workspaceId,
+                businessName = "Linked Business",
+                workspaceId = targetWs,
                 permissionMode = perm
             )
             _deviceAuthInfo.value = auth
+            if (hadOwnMain) {
+                viewModelScope.launch {
+                    repository.stampOwnBusinessesWithDeviceId(
+                        ownDeviceId = ownDevId,
+                        excludedSyncIds = _deviceAuthInfo.value.linkedBusinessSyncIds
+                    )
+                }
+            }
             refreshDeviceAuthState()
             return true
         }
@@ -5608,18 +5871,19 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         permissionMode: String = DeviceAuthInfo.PERMISSION_READ_WRITE
     ) {
         val app = getApplication<Application>()
+        val effAuth = currentEffectiveAuth()
         val newDevice = LinkedDeviceInfo(
             deviceId = "dev-" + java.util.UUID.randomUUID().toString().take(6),
             deviceName = name.trim().ifEmpty { "Counter Device" },
             deviceRole = role.trim().ifEmpty { "Cashier / Counter Staff" },
-            phoneNumber = phone.trim().ifEmpty { _deviceAuthInfo.value.phoneNumber },
+            phoneNumber = phone.trim().ifEmpty { effAuth.phoneNumber },
             linkedAt = System.currentTimeMillis(),
             lastActive = System.currentTimeMillis(),
             isCurrentDevice = false,
             model = "Linked Android Mobile",
             permissionMode = permissionMode
         )
-        DeviceRegistrationManager.addLinkedDevice(app, newDevice)
+        DeviceRegistrationManager.addLinkedDevice(app, newDevice, effAuth.workspaceId)
         refreshDeviceAuthState()
     }
 
@@ -5630,7 +5894,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             DeviceRegistrationManager.clearRegistration(app)
             refreshDeviceAuthState()
         } else {
-            val wsId = _deviceAuthInfo.value.workspaceId
+            val wsId = currentEffectiveAuth().workspaceId
             val dev = _linkedDevices.value.find { it.deviceId == deviceId }
             if (wsId.isNotBlank() && dev != null) {
                 viewModelScope.launch {
@@ -5638,7 +5902,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     refreshDeviceAuthState()
                 }
             } else {
-                DeviceRegistrationManager.removeLinkedDevice(app, deviceId)
+                DeviceRegistrationManager.removeLinkedDevice(app, deviceId, wsId)
                 refreshDeviceAuthState()
             }
         }
@@ -5658,23 +5922,26 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         val cleanName = localDeviceName.trim().ifBlank { "Counter Phone" }
         val cleanStaff = staffUserName.trim().ifBlank { cleanName }
         val currentAuthPre = DeviceRegistrationManager.getAuthInfo(getApplication())
-        val isSelfSender = grant.senderDeviceId.isNotBlank() && (
-            grant.senderDeviceId == currentAuthPre.deviceId ||
-                (currentAuthPre.ownDeviceId.isNotBlank() && grant.senderDeviceId == currentAuthPre.ownDeviceId)
+        if (DeviceRegistrationManager.shouldBlockAsTrueSelfPairing(
+                currentAuth = currentAuthPre,
+                targetWorkspaceId = grant.workspaceId,
+                targetAdminDeviceId = grant.senderDeviceId
             )
-        val isSelfWorkspace = currentAuthPre.isPrimaryAdmin &&
-            grant.workspaceId.isNotBlank() && (
-            grant.workspaceId == currentAuthPre.ownWorkspaceId ||
-                grant.workspaceId == currentAuthPre.workspaceId
-            )
-        if (isSelfSender || isSelfWorkspace) {
+        ) {
             onDone(Result.failure(IllegalStateException("Self-pairing blocked: آپ اپنے ہی ڈیوائس یا اپنے Main Admin اکاؤنٹ کا بارکوڈ اسکین نہیں کر سکتے۔")))
             return
         }
         val user = try { Firebase.auth.currentUser } catch (_: Exception) { null }
         viewModelScope.launch {
             try {
-                val hadOwnMain = _deviceAuthInfo.value.hasOwnMainAccount
+                val hadOwnMain = _deviceAuthInfo.value.hasOwnMainAccount || _deviceAuthInfo.value.isPrimaryAdmin
+                val ownDevId = _deviceAuthInfo.value.ownDeviceId.ifBlank { _deviceAuthInfo.value.deviceId }
+                if (hadOwnMain) {
+                    repository.stampOwnBusinessesWithDeviceId(
+                        ownDeviceId = ownDevId,
+                        excludedSyncIds = _deviceAuthInfo.value.linkedBusinessSyncIds
+                    )
+                }
                 if (user != null && grant.cloudInviteToken.isNotBlank()) {
                     val cloudRes = cloudSyncRepository.redeemInviteToken(grant.cloudInviteToken, user, cleanName, cleanStaff)
                     if (cloudRes.isSuccess) {
@@ -5682,6 +5949,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         cloudSyncRepository.clearStaleCache()
                         if (grant.businessSyncId.isNotBlank()) {
                             DeviceRegistrationManager.addLinkedBusinessSyncId(getApplication(), grant.businessSyncId)
+                            DeviceRegistrationManager.recordLinkedBusinessWorkspace(
+                                getApplication(),
+                                grant.businessSyncId,
+                                info.workspaceId,
+                                grant.ownerName
+                            )
                         }
                         if (!hadOwnMain) {
                             repository.prepareSecondaryDeviceForSharedWorkspace(info.businessName)
@@ -5690,6 +5963,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         scheduleRollingPublicBackup()
                         refreshDeviceAuthState()
                         startCloudSessionIfReady(user)
+                        switchToNewlyLinkedBusiness(grant.businessSyncId.ifBlank { info.businessSyncId }, info.businessName)
                         onDone(Result.success("✅ Wi-Fi & Cloud سے '${info.businessName}' پر لنک اور بیک اپ سنک ہو گیا!"))
                         return@launch
                     }
@@ -5706,6 +5980,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     staffUserName = cleanStaff,
                     linkedBusinessSyncId = grant.businessSyncId
                 )
+                if (grant.businessSyncId.isNotBlank()) {
+                    DeviceRegistrationManager.recordLinkedBusinessWorkspace(
+                        app,
+                        grant.businessSyncId,
+                        grant.workspaceId,
+                        grant.ownerName
+                    )
+                }
                 if (!hadOwnMain) {
                     repository.prepareSecondaryDeviceForSharedWorkspace(grant.businessName)
                 }
@@ -5716,6 +5998,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     cloudSyncRepository.syncInitialLinkedWorkspaceBackup(grant.workspaceId, user.uid)
                     startCloudSessionIfReady(user)
                 }
+                switchToNewlyLinkedBusiness(grant.businessSyncId, grant.businessName)
                 emitMessage("✅ '${grant.businessName}' سے Wi-Fi بارکوڈ کے ذریعے لنک مکمل ہو گیا!")
                 onDone(Result.success("✅ '${grant.businessName}' سے کامیابی سے لنک ہو گیا!"))
             } catch (e: Exception) {
@@ -5726,10 +6009,11 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun recordScannedLanDevice(deviceName: String, permissionMode: String) {
         val cleanName = deviceName.trim().ifBlank { "Counter Phone" }
+        val effAuth = currentEffectiveAuth()
         addLinkedDeviceDirectly(
             name = cleanName,
             role = if (permissionMode == DeviceAuthInfo.PERMISSION_READ_ONLY) "Viewer (Read-Only)" else "Counter Staff (Read & Write)",
-            phone = _deviceAuthInfo.value.phoneNumber,
+            phone = effAuth.phoneNumber,
             permissionMode = permissionMode
         )
         emitMessage("✅ '$cleanName' بارکوڈ اسکین کر کے لنک ہو گیا!")
@@ -5885,7 +6169,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun backupToEscrowVaultNow(onResult: (Result<String>) -> Unit = {}) {
         val user = try { Firebase.auth.currentUser } catch (_: Exception) { null }
-        val auth = _deviceAuthInfo.value
+        val auth = currentEffectiveAuth()
         val email = user?.email?.takeIf { it.isNotBlank() } ?: auth.registeredGmail
         if (user == null || email.isBlank()) {
             val err = IllegalStateException("پہلے Gmail سائن ان مکمل کریں تاکہ Escrow Vault محفوظ ہو سکے")

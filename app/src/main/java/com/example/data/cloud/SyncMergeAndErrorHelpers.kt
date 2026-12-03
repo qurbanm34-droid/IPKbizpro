@@ -223,6 +223,14 @@ object CloudSyncErrorClassifier {
             )
         }
 
+        if (lower.contains("app check") || lower.contains("appcheck") || lower.contains("attestation")) {
+            return ClassifiedSyncError(
+                isOfflineOrTransient = false,
+                isMembershipMissing = false,
+                userFriendlyMessage = "Firebase App Check verification pending on this debug/test install — verify Release APK or App Check token in Firebase Console."
+            )
+        }
+
         val isPermDenied = (t is FirebaseFirestoreException &&
             t.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) ||
             lower.contains("permission_denied") ||
