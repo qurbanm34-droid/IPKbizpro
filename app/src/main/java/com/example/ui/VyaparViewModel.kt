@@ -45,6 +45,7 @@ import com.example.data.cloud.CloudSyncRepository
 import com.example.data.cloud.CloudSyncState
 import com.example.data.cloud.CloudSyncWorker
 import com.example.data.cloud.ConnectivityStatus
+import com.example.data.cloud.DriveApiDisabledException
 import com.example.data.cloud.DriveAuthExpiredException
 import com.example.data.cloud.DriveTokenResult
 import com.example.data.cloud.GoogleDriveSyncManager
@@ -284,12 +285,13 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     private val _onboardingInitialTab = MutableStateFlow(0)
     val onboardingInitialTab: StateFlow<Int> = _onboardingInitialTab.asStateFlow()
 
-    private val _deviceAuthInfo = MutableStateFlow(DeviceRegistrationManager.getAuthInfo(application))
+    private val initialAuthInfo: DeviceAuthInfo = DeviceRegistrationManager.getAuthInfo(application)
+    private val _deviceAuthInfo = MutableStateFlow(initialAuthInfo)
     val deviceAuthInfo: StateFlow<DeviceAuthInfo> = _deviceAuthInfo.asStateFlow()
     val deviceAuth: StateFlow<DeviceAuthInfo> = _deviceAuthInfo.asStateFlow()
 
     val isRegistered: StateFlow<Boolean> = _deviceAuthInfo.map { it.isRegistered }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), _deviceAuthInfo.value.isRegistered)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), initialAuthInfo.isRegistered)
 
     private val _linkedDevices = MutableStateFlow(DeviceRegistrationManager.getLinkedDevices(application))
     val linkedDevices: StateFlow<List<LinkedDeviceInfo>> = _linkedDevices.asStateFlow()
@@ -333,14 +335,15 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // Network & Cloud Sync States
-    private val _isOnline = MutableStateFlow(checkCurrentConnectivity(application))
+    private val initialOnline = checkCurrentConnectivity(application)
+    private val _isOnline = MutableStateFlow(initialOnline)
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
-    private val _internetReachable = MutableStateFlow(checkCurrentConnectivity(application))
+    private val _internetReachable = MutableStateFlow(initialOnline)
     val internetReachable: StateFlow<Boolean> = _internetReachable.asStateFlow()
 
     private val _connectivityStatus = MutableStateFlow(
-        if (checkCurrentConnectivity(application)) ConnectivityStatus.WIFI_CONNECTED else ConnectivityStatus.NO_NETWORK
+        if (initialOnline) ConnectivityStatus.WIFI_CONNECTED else ConnectivityStatus.NO_NETWORK
     )
     val connectivityStatus: StateFlow<ConnectivityStatus> = _connectivityStatus.asStateFlow()
 
@@ -368,12 +371,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     // Google Drive & Gmail Identity States (Role-Separated: Original Master vs Linked Save-Only)
     private val _registeredGmail = MutableStateFlow(
-        DeviceRegistrationManager.getAuthInfo(application).registeredGmail
+        initialAuthInfo.registeredGmail
             .ifBlank { try { Firebase.auth.currentUser?.email ?: "" } catch (_: Exception) { "" } }
     )
     val registeredGmail: StateFlow<String> = _registeredGmail.asStateFlow()
 
-    private val _originalAdminGmail = MutableStateFlow(DeviceRegistrationManager.getAuthInfo(application).originalAdminGmail)
+    private val _originalAdminGmail = MutableStateFlow(initialAuthInfo.originalAdminGmail)
     val originalAdminGmail: StateFlow<String> = _originalAdminGmail.asStateFlow()
 
     private val _isDriveAuthorized = MutableStateFlow(DeviceRegistrationManager.isDriveAuthorized(application))
@@ -390,15 +393,19 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     )
     val lastDriveSyncTime: StateFlow<Long> = _lastDriveSyncTime.asStateFlow()
 
-    private val _lastDriveSyncError = MutableStateFlow(DeviceRegistrationManager.getLastDriveSyncError(application))
+    private val initialDriveError = DeviceRegistrationManager.getLastDriveSyncError(application)?.let { err ->
+        if (err.contains("{\"error\"")) GoogleDriveSyncManager.parseDriveHttpError(403, err.substringAfter(":", err)).message else err
+    }
+    private val _lastDriveSyncError = MutableStateFlow(initialDriveError)
     val lastDriveSyncError: StateFlow<String?> = _lastDriveSyncError.asStateFlow()
 
     private val _isDriveSyncing = MutableStateFlow(false)
     val isDriveSyncing: StateFlow<Boolean> = _isDriveSyncing.asStateFlow()
 
     private val _driveNeedsConsent = MutableStateFlow(
-        DeviceRegistrationManager.getLastDriveSyncError(application)
-            ?.contains("Reconnect", ignoreCase = true) == true
+        initialDriveError?.contains("Reconnect", ignoreCase = true) == true ||
+            initialDriveError?.contains("permission needed", ignoreCase = true) == true ||
+            initialDriveError?.contains("permission expired", ignoreCase = true) == true
     )
     val driveNeedsConsent: StateFlow<Boolean> = _driveNeedsConsent.asStateFlow()
 
@@ -421,6 +428,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     private var pendingGoogleAuthSuccessCallback: ((FirebaseUser) -> Unit)? = null
     private var pendingGoogleAuthErrorCallback: ((String) -> Unit)? = null
+
+    private val _currentOnboardingTab = MutableStateFlow(0)
+    val currentOnboardingTab: StateFlow<Int> = _currentOnboardingTab.asStateFlow()
+
+    @Volatile
+    private var externalAuthFlowStartedAtMs: Long = 0L
 
     @Volatile
     private var hasAutoPromptedDriveThisSession = false
@@ -1281,7 +1294,14 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Yield briefly so MainActivity's initial SurfaceSyncGroup frame renders without Main-Thread contention
+            delay(120L)
+            // Schedule resilient background WorkManager periodic sync off Main Thread
+            CloudSyncWorker.schedulePeriodicSync(application)
+            if (_autoDriveSyncEnabled.value) {
+                CloudSyncWorker.schedulePeriodicDriveBackup(application)
+            }
             // Clean stale upgrade/error/cache flags safely while preserving Room DB, profiles, and linked devices
             val upgradeDecision = AppUpgradeStateSanitizer.sanitizeOnAppStart(application)
             if (upgradeDecision.shouldClearStaleCaches) {
@@ -1308,7 +1328,6 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             autoPopulateTradeStockIfNeeded(currentBiz, forceAddMissing = false, showToast = false)
             repository.erpHelper.ensureDefaultCashBankAccounts(_activeBusinessId.value, _deviceAuthInfo.value, currentFirebaseUid())
             refreshDeviceAuthState()
-            refreshAutoBackupState()
             AutoBackupManager.checkAndPerformScheduledBackup(application, repository)
             refreshAutoBackupState()
             refreshPublicDownloadBackups()
@@ -1353,12 +1372,6 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Schedule resilient background WorkManager periodic sync on CONNECTED network
-        CloudSyncWorker.schedulePeriodicSync(application)
-        if (_autoDriveSyncEnabled.value) {
-            CloudSyncWorker.schedulePeriodicDriveBackup(application)
-        }
-
         // Network monitor for automatic online sync across Wi-Fi, Mobile Data, LAN & Cloud Vault
         try {
             val cm = application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1384,7 +1397,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                     updateConnectivityStatusFromState(caps)
 
                     if (wasOffline || transportChanged || (hasValidated && wasUnreachable)) {
-                        viewModelScope.launch {
+                        viewModelScope.launch(Dispatchers.IO) {
                             val reachable = if (hasValidated) true else probeActualInternetReachability()
                             _internetReachable.value = reachable
                             updateConnectivityStatusFromState(caps)
@@ -1427,7 +1440,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         _internetReachable.value = false
                         updateConnectivityStatusFromState()
                         cloudSyncRepository.markOffline()
-                        viewModelScope.launch {
+                        viewModelScope.launch(Dispatchers.IO) {
                             runOfflineLanFallbackAndUpdateStatus(isManual = false)
                         }
                     } else {
@@ -1443,7 +1456,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         // Periodic local snapshot backup loop
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             while (true) {
                 delay(30 * 60 * 1000L)
                 AutoBackupManager.checkAndPerformScheduledBackup(application, repository)
@@ -1465,7 +1478,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
         // Continuous Auto-Retry Sync Loop (Local DB Queue + Firestore + Cloud Vault + Wi-Fi/LAN/Mobile Data)
         // Stops cleanly when non-retryable errors occur or after capped retries so errors never loop infinitely.
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             delay(1500L)
             var consecutiveFailures = 0
             while (true) {
@@ -3182,20 +3195,22 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     // Auto Backup Actions
     fun refreshAutoBackupState() {
         val app = getApplication<Application>()
-        _autoBackupEnabled.value = AutoBackupManager.isAutoBackupEnabled(app)
-        _autoBackupIntervalHours.value = AutoBackupManager.getIntervalHours(app)
-        _lastAutoBackupTime.value = AutoBackupManager.getLastBackupTimestamp(app)
-        _lastAutoBackupStatus.value = AutoBackupManager.getLastBackupStatus(app)
-        val autoFiles = AutoBackupManager.listAutoBackupFiles(app)
-        _autoBackupFiles.value = autoFiles
-        if (_lastBackupSizeBytes.value <= 0L) {
-            val inferredBytes = autoFiles.firstOrNull()?.length() ?: 0L
-            if (inferredBytes > 0L) {
-                _lastBackupSizeBytes.value = inferredBytes
-                syncMetaPrefs.edit().putLong("last_backup_size_bytes", inferredBytes).apply()
+        viewModelScope.launch(Dispatchers.IO) {
+            _autoBackupEnabled.value = AutoBackupManager.isAutoBackupEnabled(app)
+            _autoBackupIntervalHours.value = AutoBackupManager.getIntervalHours(app)
+            _lastAutoBackupTime.value = AutoBackupManager.getLastBackupTimestamp(app)
+            _lastAutoBackupStatus.value = AutoBackupManager.getLastBackupStatus(app)
+            val autoFiles = AutoBackupManager.listAutoBackupFilesAsync(app)
+            _autoBackupFiles.value = autoFiles
+            if (_lastBackupSizeBytes.value <= 0L) {
+                val inferredBytes = autoFiles.firstOrNull()?.length() ?: 0L
+                if (inferredBytes > 0L) {
+                    _lastBackupSizeBytes.value = inferredBytes
+                    syncMetaPrefs.edit().putLong("last_backup_size_bytes", inferredBytes).apply()
+                }
             }
+            refreshPublicDownloadBackups()
         }
-        refreshPublicDownloadBackups()
     }
 
     fun refreshPublicDownloadBackups() {
@@ -3325,7 +3340,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun triggerImmediateAutoBackup() {
         val app = getApplication<Application>()
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             AutoBackupManager.performBackupNow(app, repository)
             refreshAutoBackupState()
             triggerCloudPush()
@@ -3397,7 +3412,22 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     // DEVICE REGISTRATION, WHATSAPP QR/OTP PAIRING & CLOUD SYNC
     // ==========================================
     fun setOnboardingInitialTab(tab: Int) {
-        _onboardingInitialTab.value = tab.coerceIn(0, 3)
+        val safe = tab.coerceIn(0, 3)
+        _onboardingInitialTab.value = safe
+        _currentOnboardingTab.value = safe
+    }
+
+    fun setCurrentOnboardingTab(tab: Int) {
+        _currentOnboardingTab.value = tab.coerceIn(0, 3)
+    }
+
+    fun beginExternalAuthFlow() {
+        externalAuthFlowStartedAtMs = System.currentTimeMillis()
+    }
+
+    fun endExternalAuthFlow() {
+        externalAuthFlowStartedAtMs = 0L
+        AppLockManager.recordUnlocked(getApplication())
     }
 
     fun activateFreeOfflineMode() {
@@ -3538,14 +3568,24 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         _deviceAuthInfo.value = refreshedAuth
         _registeredGmail.value = refreshedAuth.registeredGmail.ifBlank { fbEmail }
         _originalAdminGmail.value = refreshedAuth.originalAdminGmail
-        val persistedDriveErr = DeviceRegistrationManager.getLastDriveSyncError(app)
+        val rawDriveErr = DeviceRegistrationManager.getLastDriveSyncError(app)
+        val persistedDriveErr = rawDriveErr?.let { err ->
+            if (err.contains("{\"error\"")) {
+                val cleaned = GoogleDriveSyncManager.parseDriveHttpError(403, err.substringAfter(":", err)).message
+                DeviceRegistrationManager.setLastDriveSync(app, 0L, cleaned)
+                cleaned
+            } else {
+                err
+            }
+        }
         val persistedDriveAuth = DeviceRegistrationManager.isDriveAuthorized(app)
         _isDriveAuthorized.value = persistedDriveAuth
         _autoDriveSyncEnabled.value = DeviceRegistrationManager.isAutoDriveSyncEnabled(app)
         _lastDriveSyncTime.value = DeviceRegistrationManager.getLastDriveSyncTime(app)
         _lastDriveSyncError.value = persistedDriveErr
-        _driveNeedsConsent.value = !persistedDriveAuth ||
-            persistedDriveErr?.contains("Reconnect", ignoreCase = true) == true
+        _driveNeedsConsent.value = persistedDriveErr?.contains("Reconnect", ignoreCase = true) == true ||
+            persistedDriveErr?.contains("permission needed", ignoreCase = true) == true ||
+            persistedDriveErr?.contains("permission expired", ignoreCase = true) == true
     }
 
     fun setFreeLocalModePreferred(preferred: Boolean) {
@@ -3570,23 +3610,35 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onGoogleAuthCompleted(user: FirebaseUser) {
         val app = getApplication<Application>()
+        endExternalAuthFlow()
         DeviceRegistrationManager.setFreeLocalModePreferred(app, false)
+        user.email?.takeIf { it.isNotBlank() }?.let { email ->
+            DeviceRegistrationManager.setRegisteredGmail(app, email)
+        }
+        DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
+        if (checkCurrentConnectivity(app)) {
+            _isOnline.value = true
+            updateConnectivityStatusFromState()
+        }
         _freeLocalModePreferred.value = false
         _forceShowAuthScreen.value = false
         _googleAuthDiagnostic.value = null
+        _lastDriveSyncError.value = null
+        _driveNeedsConsent.value = false
         cloudSyncRepository.clearSyncError()
         refreshDeviceAuthState()
         startCloudSessionIfReady(user)
+        CloudSyncWorker.enqueueImmediateOnNetwork(app)
         autoSyncWakeChannel.trySend(Unit)
     }
 
     fun checkAppUpdatePolicy() {
         val app = getApplication<Application>()
-        val localEffective = AppUpdateManager.getEffectivePolicy(app, BuildConfig.VERSION_CODE)
-        _appUpdatePolicy.value = localEffective
-        _isForceUpdateBlocked.value = AppUpdateEvaluator.isUpdateRequired(BuildConfig.VERSION_CODE, localEffective)
-        if (_isOnline.value) {
-            viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            val localEffective = AppUpdateManager.getEffectivePolicy(app, BuildConfig.VERSION_CODE)
+            _appUpdatePolicy.value = localEffective
+            _isForceUpdateBlocked.value = AppUpdateEvaluator.isUpdateRequired(BuildConfig.VERSION_CODE, localEffective)
+            if (_isOnline.value) {
                 val remote = cloudSyncRepository.fetchGlobalUpdatePolicy()
                 if (remote != null) {
                     _appUpdatePolicy.value = remote
@@ -3638,17 +3690,19 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         if (!_autoDriveSyncEnabled.value) return false
         val auth = _deviceAuthInfo.value
         if (!auth.isRegistered || auth.workspaceId.isBlank() || !auth.canWriteData) return false
-        if (!_lastDriveSyncError.value.isNullOrBlank()) return true
         val app = getApplication<Application>()
         val lastVaultTs = syncMetaPrefs.getLong("vault_backup_ts", 0L)
         val lastDriveTs = DeviceRegistrationManager.getLastDriveSyncTime(app)
-        if (lastVaultTs == 0L || (DeviceRegistrationManager.isDriveAuthorized(app) && lastDriveTs == 0L)) return true
+        val driveActiveAndHealthy = DeviceRegistrationManager.isDriveAuthorized(app) &&
+            !_driveNeedsConsent.value &&
+            !CloudSyncErrorClassifier.isNonRetryableErrorMessage(_lastDriveSyncError.value)
+        if (lastVaultTs == 0L || (driveActiveAndHealthy && lastDriveTs == 0L)) return true
         val prevVaultHash = syncMetaPrefs.getString("vault_backup_hash", "") ?: ""
         val prevDriveHash = DeviceRegistrationManager.getLastDriveUploadedHash(app)
         return try {
             val content = repository.createBackupContent()
             val fp = GoogleDriveSyncManager.computeContentFingerprint(content)
-            fp != prevVaultHash || (DeviceRegistrationManager.isDriveAuthorized(app) && fp != prevDriveHash)
+            fp != prevVaultHash || (driveActiveAndHealthy && fp != prevDriveHash)
         } catch (_: Exception) {
             false
         }
@@ -3682,9 +3736,11 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 DeviceRegistrationManager.setDriveAuthorized(app, false)
                 _isDriveAuthorized.value = false
                 _driveNeedsConsent.value = true
-                _lastDriveSyncError.value = "Google Drive permission needed — tap Allow once"
+                _lastDriveSyncError.value = null
+                DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
                 if (allowConsentPrompt && !hasAutoPromptedDriveThisSession) {
                     hasAutoPromptedDriveThisSession = true
+                    beginExternalAuthFlow()
                     _driveConsentPromptEvents.tryEmit(tok.intentSender)
                 }
             }
@@ -3707,15 +3763,15 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val app = getApplication<Application>()
-        DeviceRegistrationManager.setFreeLocalModePreferred(app, false)
-        user.email?.takeIf { it.isNotBlank() }?.let { email ->
-            DeviceRegistrationManager.setRegisteredGmail(app, email)
-        }
-        refreshDeviceAuthState()
-        val auth = _deviceAuthInfo.value
-        if (!auth.isRegistered) return
+        viewModelScope.launch(Dispatchers.IO) {
+            DeviceRegistrationManager.setFreeLocalModePreferred(app, false)
+            user.email?.takeIf { it.isNotBlank() }?.let { email ->
+                DeviceRegistrationManager.setRegisteredGmail(app, email)
+            }
+            refreshDeviceAuthState()
+            val auth = _deviceAuthInfo.value
+            if (!auth.isRegistered) return@launch
 
-        viewModelScope.launch {
             var wsId = auth.workspaceId
             if (auth.isPrimaryAdmin) {
                 val res = cloudSyncRepository.ensureAdminWorkspace(
@@ -3846,6 +3902,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _googleAuthDiagnostic.value = null
             _isGoogleSignInInProgress.value = true
+            beginExternalAuthFlow()
             hasAutoPromptedDriveThisSession = false
             pendingGoogleAuthSuccessCallback = null
             pendingGoogleAuthErrorCallback = null
@@ -3862,25 +3919,32 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         com.example.util.GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK,
                         msg
                     )
+                    endExternalAuthFlow()
                     _isGoogleSignInInProgress.value = false
                     emitMessage("⚠️ $msg")
                 }
             } catch (e: CancellationException) {
+                endExternalAuthFlow()
                 _isGoogleSignInInProgress.value = false
                 throw e
             } catch (e: Exception) {
                 val diag = GoogleAuthHelper.diagnoseAuthError(e)
                 _googleAuthDiagnostic.value = diag
+                endExternalAuthFlow()
                 _isGoogleSignInInProgress.value = false
                 emitMessage("⚠️ ${diag.userMessage}")
             }
         }
     }
 
-    fun handleGoogleSignInFallbackResult(context: Context, data: Intent?) {
+    fun handleGoogleSignInFallbackResult(
+        context: Context,
+        data: Intent?,
+        resultCode: Int = android.app.Activity.RESULT_OK
+    ) {
         viewModelScope.launch {
             try {
-                val res = GoogleAuthHelper.handleLegacyGoogleSignInResult(context, data)
+                val res = GoogleAuthHelper.handleLegacyGoogleSignInResult(context, data, resultCode)
                 res.onSuccess { user ->
                     onGoogleAuthCompleted(user)
                     emitMessage("✅ Gmail (${user.email ?: "Connected"}) لاگ ان ہو گیا! اب خودکار کلاؤڈ اور Drive بیک اپ شروع ہو رہا ہے۔")
@@ -3897,6 +3961,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 pendingGoogleAuthSuccessCallback = null
                 pendingGoogleAuthErrorCallback = null
                 _isGoogleSignInInProgress.value = false
+                endExternalAuthFlow()
             }
         }
     }
@@ -3930,6 +3995,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _googleAuthDiagnostic.value = null
             _isGoogleSignInInProgress.value = true
+            beginExternalAuthFlow()
             hasAutoPromptedDriveThisSession = false
             var handoffToPicker = false
             try {
@@ -3974,6 +4040,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 if (!handoffToPicker) {
                     _isGoogleSignInInProgress.value = false
+                    endExternalAuthFlow()
                 }
             }
         }
@@ -3987,6 +4054,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _googleAuthDiagnostic.value = null
             _isGoogleSignInInProgress.value = true
+            beginExternalAuthFlow()
             hasAutoPromptedDriveThisSession = false
             var handoffToPicker = false
             try {
@@ -4034,6 +4102,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 if (!handoffToPicker) {
                     _isGoogleSignInInProgress.value = false
+                    endExternalAuthFlow()
                 }
             }
         }
@@ -4087,15 +4156,103 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
         _lastDriveSyncError.value = msg
     }
 
+    fun dismissDriveErrorNotice() {
+        val app = getApplication<Application>()
+        DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
+        _lastDriveSyncError.value = null
+        _driveNeedsConsent.value = false
+        _googleAuthDiagnostic.value = null
+    }
+
+    /**
+     * Reconnects Google Drive permission cleanly:
+     * 1) Checks live connectivity so tapping while offline never throws a raw API error.
+     * 2) Clears any cached broken/insufficient-scope Play Services token before re-requesting consent.
+     * 3) If the token still fails with DriveAuthExpiredException (insufficient scope), hands off to
+     *    Google Sign-In account reconnect; if Drive API is disabled in Cloud Console, informs clearly
+     *    without looping while Cloud Vault & Phone Backups stay active.
+     */
+    fun reconnectGoogleDrivePermission(
+        context: Context,
+        onNeedsConsent: (IntentSender) -> Unit
+    ) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val hasTransport = checkCurrentConnectivity(app)
+            val reachable = if (hasTransport) probeActualInternetReachability() else false
+            _isOnline.value = hasTransport
+            _internetReachable.value = reachable
+            updateConnectivityStatusFromState()
+            if (!hasTransport || !reachable) {
+                emitMessage("📴 انٹرنیٹ آن کر کے دوبارہ کوشش کریں — آپ کا ڈیٹا لوکل اور کلاؤڈ قطار میں محفوظ ہے")
+                return@launch
+            }
+            _isDriveSyncing.value = true
+            try {
+                _googleAuthDiagnostic.value = null
+                _driveNeedsConsent.value = false
+                _lastDriveSyncError.value = null
+                DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
+                DeviceRegistrationManager.setDriveAuthorized(app, false)
+                _isDriveAuthorized.value = false
+                googleDriveSyncManager.clearCachedDriveToken(app)
+
+                when (val tok = googleDriveSyncManager.requestDriveAccessToken(app)) {
+                    is DriveTokenResult.Success -> {
+                        DeviceRegistrationManager.setDriveAuthorized(app, true)
+                        _isDriveAuthorized.value = true
+                        _driveNeedsConsent.value = false
+                        val res = uploadToGoogleDriveWithToken(tok.accessToken, notifyUser = true)
+                        if (res.isFailure) {
+                            val err = res.exceptionOrNull()
+                            if (err is DriveAuthExpiredException) {
+                                // Play Services returned a token without required Drive scope -> re-auth account cleanly
+                                reconnectGoogleAccount(context)
+                            }
+                        }
+                    }
+                    is DriveTokenResult.NeedsConsent -> {
+                        DeviceRegistrationManager.setDriveAuthorized(app, false)
+                        _isDriveAuthorized.value = false
+                        _driveNeedsConsent.value = true
+                        _lastDriveSyncError.value = null
+                        DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
+                        beginExternalAuthFlow()
+                        onNeedsConsent(tok.intentSender)
+                    }
+                    is DriveTokenResult.Error -> {
+                        val diag = GoogleAuthHelper.diagnoseAuthError(IllegalStateException(tok.message))
+                        if (diag.kind == com.example.util.GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK) {
+                            _googleAuthDiagnostic.value = diag
+                            DeviceRegistrationManager.setLastDriveSync(app, 0L, tok.message)
+                            _lastDriveSyncError.value = tok.message
+                        } else if (tok.isAuthExpired) {
+                            reconnectGoogleAccount(context)
+                        } else {
+                            DeviceRegistrationManager.setLastDriveSync(app, 0L, tok.message)
+                            _lastDriveSyncError.value = tok.message
+                        }
+                        emitMessage("⚠️ ${tok.message}")
+                    }
+                }
+            } finally {
+                _isDriveSyncing.value = false
+            }
+        }
+    }
+
     fun backupToGoogleDrive(onNeedsConsent: (IntentSender) -> Unit) {
         val app = getApplication<Application>()
-        if (!_isOnline.value) {
-            val offlineMsg = "Google Drive backup unavailable while offline"
-            _lastDriveSyncError.value = offlineMsg
-            emitMessage("📴 Google Drive بیک اپ کے لیے انٹرنیٹ درکار ہے")
-            return
-        }
         viewModelScope.launch {
+            val hasTransport = checkCurrentConnectivity(app)
+            val reachable = if (hasTransport) probeActualInternetReachability() else false
+            _isOnline.value = hasTransport
+            _internetReachable.value = reachable
+            updateConnectivityStatusFromState()
+            if (!hasTransport || !reachable) {
+                emitMessage("📴 Google Drive بیک اپ کے لیے انٹرنیٹ درکار ہے — مقامی بیک اپ محفوظ ہے")
+                return@launch
+            }
             _isDriveSyncing.value = true
             try {
                 when (val tok = googleDriveSyncManager.requestDriveAccessToken(app)) {
@@ -4106,7 +4263,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         uploadToGoogleDriveWithToken(tok.accessToken, notifyUser = true)
                     }
                     is DriveTokenResult.NeedsConsent -> {
-                        markDriveReconnectRequired()
+                        DeviceRegistrationManager.setDriveAuthorized(app, false)
+                        _isDriveAuthorized.value = false
+                        _driveNeedsConsent.value = true
+                        _lastDriveSyncError.value = null
+                        DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
+                        beginExternalAuthFlow()
                         onNeedsConsent(tok.intentSender)
                     }
                     is DriveTokenResult.Error -> {
@@ -4152,7 +4314,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                         downloadFromGoogleDriveWithToken(tok.accessToken, onBackupDownloaded)
                     }
                     is DriveTokenResult.NeedsConsent -> {
-                        markDriveReconnectRequired()
+                        DeviceRegistrationManager.setDriveAuthorized(app, false)
+                        _isDriveAuthorized.value = false
+                        _driveNeedsConsent.value = true
+                        _lastDriveSyncError.value = null
+                        DeviceRegistrationManager.setLastDriveSync(app, 0L, null)
+                        beginExternalAuthFlow()
                         onNeedsConsent(tok.intentSender)
                     }
                     is DriveTokenResult.Error -> {
@@ -4219,11 +4386,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } finally {
                 _isDriveSyncing.value = false
+                endExternalAuthFlow()
             }
         }
     }
 
-    private suspend fun uploadToGoogleDriveWithToken(accessToken: String, notifyUser: Boolean) {
+    private suspend fun uploadToGoogleDriveWithToken(accessToken: String, notifyUser: Boolean): Result<String> {
         val app = getApplication<Application>()
         val auth = DeviceRegistrationManager.getAuthInfo(app)
         val content = repository.createBackupContent()
@@ -4250,20 +4418,47 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 emitMessage("✅ Google Drive (${auth.registeredGmail.ifBlank { "Gmail" }}) پر بیک اپ محفوظ ہو گیا!")
             }
         }.onFailure { err ->
-            if (err is DriveAuthExpiredException) {
-                markDriveReconnectRequired()
-                if (notifyUser) {
-                    emitMessage("🔐 Google Account Reconnection Required — براہ کرم اپنا Google اکاؤنٹ دوبارہ منسلک کریں")
+            when (err) {
+                is DriveAuthExpiredException -> {
+                    googleDriveSyncManager.clearCachedDriveToken(app, accessToken)
+                    markDriveReconnectRequired()
+                    if (notifyUser) {
+                        emitMessage("🔐 Google Drive اجازت کی تجدید ضروری ہے — براہ کرم Google اکاؤنٹ دوبارہ منسلک کریں")
+                    }
                 }
-            } else {
-                val msg = err.localizedMessage ?: "Google Drive backup failed"
-                DeviceRegistrationManager.setLastDriveSync(app, 0L, msg)
-                _lastDriveSyncError.value = msg
-                if (notifyUser) {
-                    emitMessage("⚠️ Google Drive اپ لوڈ ناکام: $msg")
+                is DriveApiDisabledException -> {
+                    DeviceRegistrationManager.setDriveAuthorized(app, false)
+                    val cleanMsg = err.localizedMessage
+                        ?: "Google Drive API is not enabled in Cloud Console yet — Cloud Vault & Phone Backups are active."
+                    DeviceRegistrationManager.setLastDriveSync(app, 0L, cleanMsg)
+                    _isDriveAuthorized.value = false
+                    _driveNeedsConsent.value = false
+                    _lastDriveSyncError.value = cleanMsg
+                    if (notifyUser) {
+                        emitMessage("ℹ️ $cleanMsg")
+                    }
+                }
+                else -> {
+                    val rawMsg = err.localizedMessage ?: "Google Drive backup failed"
+                    val cleanMsg = if (rawMsg.contains("{\"error\"")) {
+                        GoogleDriveSyncManager.parseDriveHttpError(403, rawMsg.substringAfter(":", rawMsg)).message
+                            ?: "Google Drive permission check required"
+                    } else {
+                        rawMsg
+                    }
+                    if (cleanMsg.contains("403") || cleanMsg.contains("quota", ignoreCase = true)) {
+                        DeviceRegistrationManager.setDriveAuthorized(app, false)
+                        _isDriveAuthorized.value = false
+                    }
+                    DeviceRegistrationManager.setLastDriveSync(app, 0L, cleanMsg)
+                    _lastDriveSyncError.value = cleanMsg
+                    if (notifyUser) {
+                        emitMessage("⚠️ Google Drive اپ لوڈ: $cleanMsg")
+                    }
                 }
             }
         }
+        return res
     }
 
     private suspend fun downloadFromGoogleDriveWithToken(
@@ -4408,6 +4603,8 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 // 4. Optional Google Drive v3 backup (only runs automatically if user already authorized Drive manually)
                 if (DeviceRegistrationManager.isDriveAuthorized(app) &&
+                    !_driveNeedsConsent.value &&
+                    !CloudSyncErrorClassifier.isNonRetryableErrorMessage(_lastDriveSyncError.value) &&
                     _googleAuthDiagnostic.value?.kind != com.example.util.GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK
                 ) {
                     try {
@@ -4427,7 +4624,7 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                                     DeviceRegistrationManager.setDriveAuthorized(app, false)
                                     _isDriveAuthorized.value = false
                                     _driveNeedsConsent.value = true
-                                    _lastDriveSyncError.value = "Google Drive permission needed — tap Allow once in Sync & Backup"
+                                    _lastDriveSyncError.value = null
                                 }
                                 is DriveTokenResult.Error -> {
                                     val diag = GoogleAuthHelper.diagnoseAuthError(IllegalStateException(tok.message))
@@ -4443,7 +4640,16 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
                     } catch (e: DriveAuthExpiredException) {
+                        googleDriveSyncManager.clearCachedDriveToken(app)
                         markDriveReconnectRequired()
+                    } catch (e: DriveApiDisabledException) {
+                        DeviceRegistrationManager.setDriveAuthorized(app, false)
+                        _isDriveAuthorized.value = false
+                        _driveNeedsConsent.value = false
+                        val msg = e.localizedMessage
+                            ?: "Google Drive API is not enabled in Cloud Console yet — Cloud Vault & Phone Backups are active."
+                        DeviceRegistrationManager.setLastDriveSync(app, 0L, msg)
+                        _lastDriveSyncError.value = msg
                     } catch (_: Exception) {
                         // Drive sync stays non-fatal alongside Cloud Vault & Firestore
                     }
@@ -5112,7 +5318,10 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun tryAutoRecoverWorkspaceOnSignIn(user: FirebaseUser) {
-        if (_deviceAuthInfo.value.isRegistered || !_isOnline.value) return
+        if (_deviceAuthInfo.value.isRegistered) return
+        // Do not auto-recover/overwrite when user is explicitly linking a secondary Counter Device on Tab 2
+        if (_currentOnboardingTab.value == 2) return
+        if (!checkCurrentConnectivity(getApplication()) && !_isOnline.value) return
         if (autoRecoveryAttemptedUid == user.uid) return
         autoRecoveryAttemptedUid = user.uid
         viewModelScope.launch {
@@ -5581,6 +5790,11 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onAppBackgrounded() {
+        if (_isGoogleSignInInProgress.value || _isDriveSyncing.value ||
+            AppLockManager.shouldSuppressRelockForExternalAuth(externalAuthFlowStartedAtMs)
+        ) {
+            return
+        }
         if (_appLockConfig.value.isEnabled) {
             AppLockManager.recordBackgroundTimestamp(getApplication())
         }
@@ -5589,6 +5803,12 @@ class VyaparViewModel(application: Application) : AndroidViewModel(application) 
     fun onAppResumed() {
         val cfg = AppLockManager.getConfig(getApplication())
         _appLockConfig.value = cfg
+        if (_isGoogleSignInInProgress.value ||
+            AppLockManager.shouldSuppressRelockForExternalAuth(externalAuthFlowStartedAtMs)
+        ) {
+            AppLockManager.recordUnlocked(getApplication())
+            return
+        }
         if (AppLockManager.shouldRelockOnResume(getApplication())) {
             _isAppLocked.value = true
         }

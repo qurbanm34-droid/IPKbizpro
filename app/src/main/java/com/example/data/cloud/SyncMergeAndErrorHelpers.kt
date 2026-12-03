@@ -161,7 +161,7 @@ data class ClassifiedSyncError(
 
 object CloudSyncErrorClassifier {
     fun isRetryableException(t: Throwable): Boolean {
-        if (t is DriveAuthExpiredException) return false
+        if (t is DriveAuthExpiredException || t is DriveApiDisabledException) return false
         if (t is IOException) return true
         if (t is FirebaseFirestoreException) {
             return when (t.code) {
@@ -275,6 +275,12 @@ object CloudSyncErrorClassifier {
             lower.contains("403") ||
             lower.contains("access_denied") ||
             lower.contains("testing mode") ||
+            lower.contains("drive api") ||
+            lower.contains("not enabled") ||
+            lower.contains("accessnotconfigured") ||
+            lower.contains("service_disabled") ||
+            lower.contains("insufficient") ||
+            lower.contains("quota") ||
             lower.contains("self-pairing") ||
             lower.contains("منظوری ضروری")
     }

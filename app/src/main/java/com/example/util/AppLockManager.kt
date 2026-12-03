@@ -138,6 +138,17 @@ object AppLockManager {
         return shouldLockForElapsed(lastBg, nowMillis, cfg.timeoutMillis)
     }
 
+    const val EXTERNAL_AUTH_SUPPRESSION_WINDOW_MS = 120_000L
+
+    fun shouldSuppressRelockForExternalAuth(
+        externalAuthStartedAtMs: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (externalAuthStartedAtMs <= 0L) return false
+        val elapsed = nowMillis - externalAuthStartedAtMs
+        return elapsed in 0L..EXTERNAL_AUTH_SUPPRESSION_WINDOW_MS
+    }
+
     fun shouldLockForElapsed(backgroundedAtMillis: Long, resumedAtMillis: Long, timeoutMillis: Long): Boolean {
         if (backgroundedAtMillis <= 0L) return false
         val elapsed = (resumedAtMillis - backgroundedAtMillis).coerceAtLeast(0L)

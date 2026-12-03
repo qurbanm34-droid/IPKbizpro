@@ -1254,7 +1254,7 @@ fun SettingsScreen(
                             Text("Recycle Bin", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = { Firebase.auth.signOut() },
+                            onClick = { viewModel.signOutGoogleAccount(context, openLoginAfter = true) },
                             modifier = Modifier.weight(1f).height(44.dp).testTag("settings_sign_out_button"),
                             shape = RoundedCornerShape(10.dp)
                         ) {

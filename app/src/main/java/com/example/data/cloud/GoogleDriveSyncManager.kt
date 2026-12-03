@@ -10,6 +10,7 @@ import com.example.data.BackupIntegrityHelper
 import com.example.data.BackupManager
 import com.example.data.DeviceAuthInfo
 import com.example.data.DeviceRegistrationManager
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
@@ -31,6 +32,8 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class DriveAuthExpiredException(message: String) : IllegalStateException(message)
+
+class DriveApiDisabledException(message: String) : IllegalStateException(message)
 
 sealed class DriveTokenResult {
     data class Success(val accessToken: String) : DriveTokenResult()
@@ -114,6 +117,114 @@ class GoogleDriveSyncManager(
             val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
         }
+
+        /**
+         * Parses raw Google Drive REST error JSON into a clean, single-line human-readable
+         * exception without ever surfacing truncated raw JSON like `{"error":{` to UI cards.
+         */
+        fun parseDriveHttpError(httpCode: Int, rawBody: String): Throwable {
+            var parsedMsg = ""
+            var parsedReason = ""
+            var parsedStatus = ""
+            runCatching {
+                val root = JSONObject(rawBody)
+                val errObj = root.optJSONObject("error") ?: root
+                parsedMsg = errObj.optString("message", "").trim()
+                parsedStatus = errObj.optString("status", "").trim()
+                val errs = errObj.optJSONArray("errors")
+                if (errs != null && errs.length() > 0) {
+                    parsedReason = errs.optJSONObject(0)?.optString("reason", "")?.trim().orEmpty()
+                }
+            }
+            if (parsedMsg.isBlank()) {
+                parsedMsg = Regex("\"message\"\\s*:\\s*\"([^\"]+)\"")
+                    .find(rawBody)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }
+            if (parsedReason.isBlank()) {
+                parsedReason = Regex("\"reason\"\\s*:\\s*\"([^\"]+)\"")
+                    .find(rawBody)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }
+            if (parsedStatus.isBlank()) {
+                parsedStatus = Regex("\"status\"\\s*:\\s*\"([^\"]+)\"")
+                    .find(rawBody)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }
+            val combinedLower = "$parsedReason $parsedStatus $parsedMsg $rawBody".lowercase()
+            val cleanSummary = parsedMsg
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .ifBlank {
+                    rawBody.replace(Regex("[\\r\\n]+"), " ")
+                        .trim()
+                        .takeUnless { it.startsWith("{") }
+                        ?: "HTTP $httpCode"
+                }
+                .take(180)
+
+            val isInsufficientScopeOrAuth = httpCode == 401 ||
+                parsedReason.equals("insufficientPermissions", ignoreCase = true) ||
+                parsedReason.equals("authError", ignoreCase = true) ||
+                parsedReason.equals("invalidCredentials", ignoreCase = true) ||
+                parsedStatus.equals("UNAUTHENTICATED", ignoreCase = true) ||
+                combinedLower.contains("insufficient authentication scopes") ||
+                combinedLower.contains("insufficient permission") ||
+                combinedLower.contains("invalid credentials") ||
+                combinedLower.contains("token has been expired") ||
+                combinedLower.contains("revoked")
+
+            if (isInsufficientScopeOrAuth) {
+                return DriveAuthExpiredException(
+                    "Google Drive permission expired or missing Drive scope ($httpCode). Tap Reconnect Google Account to grant permission."
+                )
+            }
+
+            val isApiDisabled = httpCode == 403 && (
+                parsedReason.equals("accessNotConfigured", ignoreCase = true) ||
+                    parsedStatus.equals("PERMISSION_DENIED", ignoreCase = true) && combinedLower.contains("drive.googleapis.com") ||
+                    combinedLower.contains("has not been used in project") ||
+                    combinedLower.contains("it is disabled") ||
+                    combinedLower.contains("service_disabled")
+                )
+
+            if (isApiDisabled) {
+                return DriveApiDisabledException(
+                    "Google Drive API is not enabled in Cloud Console yet — Cloud Vault (Firestore) and Phone Download/IPKBIZPRO backups are active and safe."
+                )
+            }
+
+            val isTestingOrAccessDenied = httpCode == 403 && (
+                parsedReason.equals("access_denied", ignoreCase = true) ||
+                    combinedLower.contains("access_denied") ||
+                    combinedLower.contains("verification process") ||
+                    combinedLower.contains("approved testers") ||
+                    combinedLower.contains("unverified") ||
+                    combinedLower.contains("testing mode")
+                )
+
+            if (isTestingOrAccessDenied) {
+                return DriveAuthExpiredException(
+                    "Google OAuth Testing Mode / Verification 403 block: Publish OAuth Consent Screen in Google Cloud Console, or use Cloud Vault + Phone Backups."
+                )
+            }
+
+            if (httpCode == 403 && (parsedReason.contains("quota", ignoreCase = true) || combinedLower.contains("quota") || combinedLower.contains("rate limit"))) {
+                return IllegalStateException("Google Drive quota or rate limit reached (403): $cleanSummary")
+            }
+
+            return IllegalStateException("Google Drive error ($httpCode): $cleanSummary")
+        }
+    }
+
+    @Volatile
+    private var lastIssuedAccessToken: String? = null
+
+    suspend fun clearCachedDriveToken(context: Context, tokenOverride: String? = null) = withContext(Dispatchers.IO) {
+        val tokenToClear = tokenOverride?.takeIf { it.isNotBlank() } ?: lastIssuedAccessToken
+        lastIssuedAccessToken = null
+        if (!tokenToClear.isNullOrBlank()) {
+            runCatching {
+                GoogleAuthUtil.clearToken(context.applicationContext, tokenToClear)
+            }
+        }
     }
 
     internal fun classifyDriveTokenException(t: Throwable): DriveTokenResult.Error {
@@ -152,6 +263,7 @@ class GoogleDriveSyncManager(
                     DriveTokenResult.NeedsConsent(authResult.pendingIntent!!.intentSender)
                 }
                 !authResult.accessToken.isNullOrBlank() -> {
+                    lastIssuedAccessToken = authResult.accessToken
                     DeviceRegistrationManager.setDriveAuthorized(context, true)
                     DriveTokenResult.Success(authResult.accessToken!!)
                 }
@@ -176,6 +288,7 @@ class GoogleDriveSyncManager(
                 .getAuthorizationResultFromIntent(data)
             val token = authResult.accessToken
             if (!token.isNullOrBlank()) {
+                lastIssuedAccessToken = token
                 DeviceRegistrationManager.setDriveAuthorized(context, true)
                 DriveTokenResult.Success(token)
             } else {
@@ -230,6 +343,8 @@ class GoogleDriveSyncManager(
             throw e
         } catch (e: DriveAuthExpiredException) {
             Result.failure(e)
+        } catch (e: DriveApiDisabledException) {
+            Result.failure(e)
         } catch (e: Exception) {
             Log.e(TAG, "uploadVersionedVerifiedBackup failed", e)
             Result.failure(e)
@@ -263,7 +378,7 @@ class GoogleDriveSyncManager(
                     patchRes.getOrThrow()
                 } else {
                     val err = patchRes.exceptionOrNull()
-                    if (err is DriveAuthExpiredException) return@withContext Result.failure(err)
+                    if (err is DriveAuthExpiredException || err is DriveApiDisabledException) return@withContext Result.failure(err)
                     val msg = err?.message.orEmpty()
                     if (!msg.contains("404")) {
                         return@withContext patchRes
@@ -298,6 +413,8 @@ class GoogleDriveSyncManager(
             throw e
         } catch (e: DriveAuthExpiredException) {
             Result.failure(e)
+        } catch (e: DriveApiDisabledException) {
+            Result.failure(e)
         } catch (e: Exception) {
             Log.e(TAG, "uploadOrUpdateBackup failed", e)
             Result.failure(e)
@@ -312,11 +429,8 @@ class GoogleDriveSyncManager(
             .build()
         return httpClient.newCall(verifyReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
-            if (resp.code == 401) {
-                return@use Result.failure(DriveAuthExpiredException("Google Drive authorization expired (HTTP 401)"))
-            }
             if (!resp.isSuccessful) {
-                return@use Result.failure(IllegalStateException("Drive verification failed (${resp.code}): $body"))
+                return@use Result.failure(parseDriveHttpError(resp.code, body))
             }
             val json = JSONObject(body)
             val returnedId = json.optString("id", "")
@@ -383,11 +497,8 @@ class GoogleDriveSyncManager(
 
             val filesArr: JSONArray = httpClient.newCall(listReq).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (resp.code == 401) {
-                    return@withContext Result.failure(DriveAuthExpiredException("Google Drive authorization expired (HTTP 401)"))
-                }
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("Drive list failed (${resp.code}): $body"))
+                    return@withContext Result.failure(parseDriveHttpError(resp.code, body))
                 }
                 JSONObject(body).optJSONArray("files") ?: JSONArray()
             }
@@ -410,11 +521,12 @@ class GoogleDriveSyncManager(
 
                 val rawContent = httpClient.newCall(dlReq).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
-                    if (resp.code == 401) {
-                        return@withContext Result.failure(DriveAuthExpiredException("Google Drive authorization expired (HTTP 401)"))
-                    }
                     if (!resp.isSuccessful) {
-                        lastVerificationFailure = IllegalStateException("Drive download failed (${resp.code}): $body")
+                        val parsedErr = parseDriveHttpError(resp.code, body)
+                        if (parsedErr is DriveAuthExpiredException || parsedErr is DriveApiDisabledException) {
+                            return@withContext Result.failure(parsedErr)
+                        }
+                        lastVerificationFailure = parsedErr
                         null
                     } else {
                         body
@@ -455,11 +567,13 @@ class GoogleDriveSyncManager(
             .build()
 
         return httpClient.newCall(req).execute().use { resp ->
-            if (resp.code == 401) {
-                throw DriveAuthExpiredException("Google Drive authorization expired (HTTP 401)")
-            }
-            if (!resp.isSuccessful) return@use null
             val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                if (resp.code == 401 || resp.code == 403) {
+                    throw parseDriveHttpError(resp.code, body)
+                }
+                return@use null
+            }
             val files = JSONObject(body).optJSONArray("files") ?: return@use null
             if (files.length() > 0) files.getJSONObject(0).optString("id", "").takeIf { it.isNotBlank() } else null
         }
@@ -505,10 +619,8 @@ class GoogleDriveSyncManager(
 
         return httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
-            if (resp.code == 401) {
-                Result.failure(DriveAuthExpiredException("Google Drive authorization expired (HTTP 401)"))
-            } else if (!resp.isSuccessful) {
-                Result.failure(IllegalStateException("Google Drive upload failed (${resp.code}): $body"))
+            if (!resp.isSuccessful) {
+                Result.failure(parseDriveHttpError(resp.code, body))
             } else {
                 val id = JSONObject(body).optString("id", "")
                 if (id.isBlank()) {

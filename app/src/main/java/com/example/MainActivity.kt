@@ -76,7 +76,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -195,7 +197,8 @@ class MainActivity : ComponentActivity() {
                 .collectAsStateWithLifecycle(initialValue = try { Firebase.auth.currentUser } catch (_: Exception) { null })
             val freeLocalModePreferred by viewModel.freeLocalModePreferred.collectAsStateWithLifecycle()
             val forceShowAuthScreen by viewModel.forceShowAuthScreen.collectAsStateWithLifecycle()
-            var showSplash by remember { mutableStateOf(true) }
+            var showSplash by rememberSaveable { mutableStateOf(true) }
+            var isMainContentReady by remember { mutableStateOf(false) }
 
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
@@ -212,8 +215,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(viewModel) {
+                viewModel.uiMessageEvent.collect { msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+
             LaunchedEffect(Unit) {
-                delay(850L)
+                withFrameNanos { }
+                isMainContentReady = true
+                delay(750L)
                 showSplash = false
             }
 
@@ -228,10 +239,13 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(viewModel) {
                 viewModel.driveConsentPromptEvents.collect { intentSender ->
+                    viewModel.beginExternalAuthFlow()
                     runCatching {
                         autoDriveConsentLauncher.launch(
                             IntentSenderRequest.Builder(intentSender).build()
                         )
+                    }.onFailure {
+                        viewModel.endExternalAuthFlow()
                     }
                 }
             }
@@ -239,15 +253,20 @@ class MainActivity : ComponentActivity() {
             val googleSignInFallbackLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.StartActivityForResult()
             ) { result ->
-                viewModel.handleGoogleSignInFallbackResult(context, result.data)
+                viewModel.handleGoogleSignInFallbackResult(context, result.data, result.resultCode)
             }
 
             LaunchedEffect(viewModel) {
                 viewModel.googleSignInFallbackIntentEvents.collect { signInIntent ->
+                    viewModel.beginExternalAuthFlow()
                     runCatching {
                         googleSignInFallbackLauncher.launch(signInIntent)
-                    }.onFailure { err ->
-                        viewModel.handleGoogleSignInFallbackResult(context, null)
+                    }.onFailure {
+                        viewModel.handleGoogleSignInFallbackResult(
+                            context,
+                            null,
+                            android.app.Activity.RESULT_CANCELED
+                        )
                     }
                 }
             }
@@ -277,50 +296,54 @@ class MainActivity : ComponentActivity() {
             MyApplicationTheme(themeConfig = themeConfig) {
                 CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        when {
-                            isForceUpdateBlocked -> {
-                                ForceUpdateBlockerScreen(
-                                    policy = appUpdatePolicy,
-                                    onCheckAgain = { viewModel.checkAppUpdatePolicy() },
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                            firebaseUser == null && forceShowAuthScreen -> {
-                                AuthScreen(
-                                    onSignedIn = { signedUser ->
-                                        viewModel.onGoogleAuthCompleted(signedUser)
-                                    },
-                                    onContinueOfflineMode = {
-                                        if (!isRegistered) {
-                                            viewModel.setOnboardingInitialTab(3)
-                                        }
-                                        viewModel.dismissAuthScreenToOfflineMode()
-                                    },
-                                    onLinkExistingDevice = {
-                                        viewModel.setOnboardingInitialTab(2)
-                                        viewModel.dismissAuthScreenToOfflineMode()
-                                    },
-                                    isAlreadyRegistered = isRegistered,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                            !isRegistered -> {
-                                DeviceOnboardingScreen(
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                            isAppLocked -> {
-                                AppLockScreen(
-                                    businessName = settings.shopName,
-                                    lockConfig = appLockConfig,
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                            else -> {
-                                key(firebaseUser?.uid ?: "offline") {
-                                    VyaparApp(viewModel = viewModel)
+                        if (isMainContentReady) {
+                            when {
+                                isForceUpdateBlocked -> {
+                                    ForceUpdateBlockerScreen(
+                                        policy = appUpdatePolicy,
+                                        onCheckAgain = { viewModel.checkAppUpdatePolicy() },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                firebaseUser == null && forceShowAuthScreen -> {
+                                    AuthScreen(
+                                        onSignedIn = { signedUser ->
+                                            viewModel.onGoogleAuthCompleted(signedUser)
+                                        },
+                                        onContinueOfflineMode = {
+                                            if (!isRegistered) {
+                                                viewModel.setOnboardingInitialTab(3)
+                                            }
+                                            viewModel.dismissAuthScreenToOfflineMode()
+                                        },
+                                        onLinkExistingDevice = {
+                                            viewModel.setOnboardingInitialTab(2)
+                                            viewModel.dismissAuthScreenToOfflineMode()
+                                        },
+                                        isAlreadyRegistered = isRegistered,
+                                        onExternalAuthStarted = { viewModel.beginExternalAuthFlow() },
+                                        onExternalAuthEnded = { viewModel.endExternalAuthFlow() },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                !isRegistered -> {
+                                    DeviceOnboardingScreen(
+                                        viewModel = viewModel,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                isAppLocked -> {
+                                    AppLockScreen(
+                                        businessName = settings.shopName,
+                                        lockConfig = appLockConfig,
+                                        viewModel = viewModel,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                else -> {
+                                    key(firebaseUser?.uid ?: "offline") {
+                                        VyaparApp(viewModel = viewModel)
+                                    }
                                 }
                             }
                         }
@@ -330,7 +353,12 @@ class MainActivity : ComponentActivity() {
                             enter = fadeIn(),
                             exit = fadeOut()
                         ) {
-                            IsrarSplashOverlay(onDismiss = { showSplash = false })
+                            IsrarSplashOverlay(
+                                onDismiss = {
+                                    isMainContentReady = true
+                                    showSplash = false
+                                }
+                            )
                         }
                     }
                 }
@@ -581,12 +609,6 @@ fun VyaparApp(viewModel: VyaparViewModel = viewModel()) {
     val searchExpenses by viewModel.allExpenses.collectAsStateWithLifecycle()
     val searchPurchases by viewModel.allPurchases.collectAsStateWithLifecycle()
     val searchCashBankAccounts by viewModel.allCashBankAccounts.collectAsStateWithLifecycle()
-
-    LaunchedEffect(Unit) {
-        viewModel.uiMessageEvent.collect { msg ->
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-        }
-    }
 
     var showQuickAddProduct by remember { mutableStateOf(false) }
     var showQuickAddExpense by remember { mutableStateOf(false) }

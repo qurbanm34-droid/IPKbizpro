@@ -55,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,16 +123,18 @@ fun AuthScreen(
     onContinueOfflineMode: (() -> Unit)? = null,
     onLinkExistingDevice: (() -> Unit)? = null,
     isAlreadyRegistered: Boolean = false,
+    onExternalAuthStarted: () -> Unit = {},
+    onExternalAuthEnded: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var isSigningIn by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var authDiagnostic by remember { mutableStateOf<GoogleAuthDiagnostic?>(null) }
-    var showEmailPasswordSection by remember { mutableStateOf(false) }
-    var emailInput by remember { mutableStateOf("") }
+    var showEmailPasswordSection by rememberSaveable { mutableStateOf(false) }
+    var emailInput by rememberSaveable { mutableStateOf("") }
     var passwordInput by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
 
@@ -152,7 +155,11 @@ fun AuthScreen(
         scope.launch {
             isSigningIn = true
             try {
-                val res = GoogleAuthHelper.handleLegacyGoogleSignInResult(context, result.data)
+                val res = GoogleAuthHelper.handleLegacyGoogleSignInResult(
+                    context = context,
+                    data = result.data,
+                    resultCode = result.resultCode
+                )
                 res.onSuccess { signedUser ->
                     errorMessage = null
                     authDiagnostic = null
@@ -164,6 +171,7 @@ fun AuthScreen(
                 throw e
             } finally {
                 isSigningIn = false
+                onExternalAuthEnded()
             }
         }
     }
@@ -181,6 +189,7 @@ fun AuthScreen(
             isSigningIn = true
             errorMessage = null
             authDiagnostic = null
+            onExternalAuthStarted()
             try {
                 if (clearFirst) {
                     GoogleAuthHelper.clearGoogleSignInClients(context)
@@ -191,12 +200,15 @@ fun AuthScreen(
                 } else {
                     errorMessage = "Google Sign-In configuration missing (default_web_client_id)."
                     isSigningIn = false
+                    onExternalAuthEnded()
                 }
             } catch (e: CancellationException) {
+                onExternalAuthEnded()
                 throw e
             } catch (e: Exception) {
                 handleSignInFailure(e)
                 isSigningIn = false
+                onExternalAuthEnded()
             }
         }
     }
@@ -206,6 +218,7 @@ fun AuthScreen(
             isSigningIn = true
             errorMessage = null
             authDiagnostic = null
+            onExternalAuthStarted()
             var handoffToActivityLauncher = false
             try {
                 when (
@@ -237,6 +250,7 @@ fun AuthScreen(
             } finally {
                 if (!handoffToActivityLauncher) {
                     isSigningIn = false
+                    onExternalAuthEnded()
                 }
             }
         }

@@ -26,8 +26,9 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class GoogleAuthErrorKind {
     CANCELLED,
@@ -53,7 +54,8 @@ sealed class GoogleInteractiveSignInResult {
 
 object GoogleAuthHelper {
     private const val TAG = "GoogleAuthHelper"
-    private const val INSTANT_CANCEL_THRESHOLD_MS = 350L
+    private const val INSTANT_CANCEL_THRESHOLD_MS = 600L
+    private const val FIREBASE_AUTH_TIMEOUT_MS = 25_000L
 
     private tailrec fun Context.findActivity(): Activity? = when (this) {
         is Activity -> this
@@ -61,9 +63,13 @@ object GoogleAuthHelper {
         else -> null
     }
 
+    internal fun shouldTreatLegacyResultAsCancelled(resultCode: Int, dataNull: Boolean): Boolean =
+        resultCode == Activity.RESULT_CANCELED && dataNull
+
     internal fun isPlatformOrCooldownCancellation(t: Throwable): Boolean {
         val msg = (t.localizedMessage ?: t.message ?: "").lowercase()
-        return msg.contains("temporarily blocked") ||
+        return msg.isBlank() ||
+            msg.contains("temporarily blocked") ||
             msg.contains("too many canceled") ||
             msg.contains("not available") ||
             msg.contains("unsupported") ||
@@ -71,6 +77,22 @@ object GoogleAuthHelper {
             msg.contains("no credential") ||
             msg.contains("developer") ||
             msg.contains("sha") ||
+            msg.contains("reauth") ||
+            msg.contains("token") ||
+            msg.contains("account") ||
+            msg.contains("gms") ||
+            msg.contains("play") ||
+            msg.contains("internal") ||
+            msg.contains("network") ||
+            msg.contains("failed") ||
+            msg.contains("unavailable") ||
+            msg.contains("cannot") ||
+            msg.contains("mismatch") ||
+            msg.contains("timeout") ||
+            msg.contains("timed out") ||
+            msg.contains("interrupted") ||
+            msg.contains("flow") ||
+            msg.contains("session") ||
             msg.contains("16") ||
             msg.contains("28444")
     }
@@ -98,15 +120,8 @@ object GoogleAuthHelper {
                         "Open Google Cloud Console (project gen-lang-client-0449223607) -> OAuth consent screen -> Click 'PUBLISH APP' (In Production) to allow all Gmails, OR sign in below using Email & Password."
                 )
             }
-            t is GetCredentialCancellationException ||
-                lower.contains("cancel") ||
-                lower.contains("12501") -> {
-                GoogleAuthDiagnostic(
-                    kind = GoogleAuthErrorKind.CANCELLED,
-                    userMessage = "Google Sign-In was cancelled or dismissed. Tap Retry or Google Account Picker to sign in."
-                )
-            }
-            lower.contains("network") ||
+            t is TimeoutCancellationException ||
+                lower.contains("network") ||
                 lower.contains("timeout") ||
                 lower.contains("timed out") ||
                 lower.contains("unavailable") ||
@@ -114,7 +129,16 @@ object GoogleAuthHelper {
                 lower.contains("status code: 7") -> {
                 GoogleAuthDiagnostic(
                     kind = GoogleAuthErrorKind.NETWORK_UNAVAILABLE,
-                    userMessage = "Internet connection issue during Google Sign-In. Check Wi-Fi or Mobile Data and retry."
+                    userMessage = "Internet connection issue during Google Sign-In. Check Wi-Fi or Mobile Data and tap Retry or Account Picker."
+                )
+            }
+            t is GetCredentialCancellationException ||
+                lower.contains("cancel") ||
+                lower.contains("dismiss") ||
+                lower.contains("12501") -> {
+                GoogleAuthDiagnostic(
+                    kind = GoogleAuthErrorKind.CANCELLED,
+                    userMessage = "Google Sign-In was cancelled or did not complete. Tap Google Account Picker (متبادل لاگ ان) or Retry to sign in."
                 )
             }
             lower.contains("operation_not_allowed") ||
@@ -122,6 +146,13 @@ object GoogleAuthHelper {
                 GoogleAuthDiagnostic(
                     kind = GoogleAuthErrorKind.OTHER,
                     userMessage = "Email/Password Sign-In is not enabled in Firebase Console yet. Enable Authentication -> Sign-in method -> Email/Password in Firebase Console."
+                )
+            }
+            lower.contains("user_disabled") ||
+                lower.contains("disabled by an administrator") -> {
+                GoogleAuthDiagnostic(
+                    kind = GoogleAuthErrorKind.OTHER,
+                    userMessage = "This Google/Firebase account is disabled. Please switch to another Gmail account."
                 )
             }
             else -> {
@@ -160,7 +191,9 @@ object GoogleAuthHelper {
                     .requestIdToken(webClientId)
                     .requestEmail()
                     .build()
-                GoogleSignIn.getClient(uiContext, gso).signOut().await()
+                withTimeoutOrNull(5_000L) {
+                    GoogleSignIn.getClient(uiContext, gso).signOut().await()
+                }
             }
         }
     }
@@ -168,9 +201,13 @@ object GoogleAuthHelper {
     @Suppress("DEPRECATION")
     suspend fun handleLegacyGoogleSignInResult(
         context: Context,
-        data: Intent?
+        data: Intent?,
+        resultCode: Int = Activity.RESULT_OK
     ): Result<FirebaseUser> {
         return try {
+            if (shouldTreatLegacyResultAsCancelled(resultCode, data == null)) {
+                return Result.failure(GetCredentialCancellationException("Google Account selection was dismissed."))
+            }
             val task = GoogleSignIn.getSignedInAccountFromIntent(data)
             val account = task.getResult(ApiException::class.java)
             val idToken = account.idToken
@@ -180,9 +217,11 @@ object GoogleAuthHelper {
                 )
             }
             val firebaseCredential = GoogleAuthProvider.getCredential(idToken, null)
-            val authResult = withTimeout(15_000L) {
+            val authResult = withTimeoutOrNull(FIREBASE_AUTH_TIMEOUT_MS) {
                 Firebase.auth.signInWithCredential(firebaseCredential).await()
-            }
+            } ?: return Result.failure(
+                IllegalStateException("Network timeout while signing in with Google. Check internet and tap Retry.")
+            )
             val signedUser = authResult.user
                 ?: return Result.failure(IllegalStateException("Firebase sign-in returned no user."))
             val gmail = signedUser.email ?: account.email ?: ""
@@ -190,6 +229,8 @@ object GoogleAuthHelper {
                 DeviceRegistrationManager.setRegisteredGmail(context, gmail)
             }
             Result.success(signedUser)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Network timeout while signing in with Google. Check internet and tap Retry.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
@@ -247,54 +288,56 @@ object GoogleAuthHelper {
                 onSuccess = { GoogleInteractiveSignInResult.Success(it) },
                 onFailure = { GoogleInteractiveSignInResult.Failed(it) }
             )
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "Primary GetSignInWithGoogleOption timed out: ${e.message}", e)
+            credentialError = e
         } catch (e: CancellationException) {
-            throw e
-        } catch (e: GetCredentialCancellationException) {
+            if (e !is GetCredentialCancellationException) throw e
             val elapsed = SystemClock.elapsedRealtime() - primaryStartMs
-            if (!isPlatformOrCooldownCancellation(e) && elapsed >= INSTANT_CANCEL_THRESHOLD_MS) {
-                return GoogleInteractiveSignInResult.Cancelled(
-                    "Google Sign-In was cancelled. Tap Retry or use Google Account Picker."
-                )
+            // Fall through to classic Google Account Picker if Play Services aborted post-selection or rapidly;
+            // only treat as clean user dismiss if Credential Manager genuinely was dismissed without switching accounts.
+            if (!clearExistingSession && !isPlatformOrCooldownCancellation(e) && elapsed >= INSTANT_CANCEL_THRESHOLD_MS) {
+                Log.w(TAG, "Primary Credential Manager cancelled after ${elapsed}ms; falling back to Account Picker.", e)
+            } else {
+                Log.w(TAG, "Primary Credential Manager cancelled rapidly (${elapsed}ms): ${e.message}", e)
             }
-            Log.w(TAG, "Primary Credential Manager cancelled rapidly (${elapsed}ms): ${e.message}", e)
             credentialError = e
         } catch (e: Exception) {
             Log.w(TAG, "Primary GetSignInWithGoogleOption failed: ${e.message}", e)
             credentialError = e
         }
 
-        // 2. Secondary: Credential Manager Google ID option
-        val secondaryStartMs = SystemClock.elapsedRealtime()
-        try {
-            val googleIdOption = GetGoogleIdOption.Builder()
-                .setFilterByAuthorizedAccounts(false)
-                .setServerClientId(webClientId)
-                .setAutoSelectEnabled(false)
-                .build()
-            val fallbackRequest = GetCredentialRequest.Builder()
-                .addCredentialOption(googleIdOption)
-                .build()
-            val fallbackResponse = credentialManager.getCredential(uiContext, fallbackRequest)
-            return handleCredentialResponse(context, fallbackResponse).fold(
-                onSuccess = { GoogleInteractiveSignInResult.Success(it) },
-                onFailure = { GoogleInteractiveSignInResult.Failed(it) }
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: GetCredentialCancellationException) {
-            val elapsed = SystemClock.elapsedRealtime() - secondaryStartMs
-            if (!isPlatformOrCooldownCancellation(e) && elapsed >= INSTANT_CANCEL_THRESHOLD_MS) {
-                return GoogleInteractiveSignInResult.Cancelled(
-                    "Google Sign-In was cancelled. Tap Retry or use Google Account Picker."
+        // 2. Secondary: Credential Manager Google ID option (skip when switching account directly into full picker)
+        if (!clearExistingSession && credentialError !is GetCredentialCancellationException) {
+            val secondaryStartMs = SystemClock.elapsedRealtime()
+            try {
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(webClientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(googleIdOption)
+                    .build()
+                val fallbackResponse = credentialManager.getCredential(uiContext, fallbackRequest)
+                return handleCredentialResponse(context, fallbackResponse).fold(
+                    onSuccess = { GoogleInteractiveSignInResult.Success(it) },
+                    onFailure = { GoogleInteractiveSignInResult.Failed(it) }
                 )
+            } catch (e: TimeoutCancellationException) {
+                credentialError = credentialError ?: e
+            } catch (e: CancellationException) {
+                if (e !is GetCredentialCancellationException) throw e
+                val elapsed = SystemClock.elapsedRealtime() - secondaryStartMs
+                Log.w(TAG, "Secondary GetGoogleIdOption cancelled (${elapsed}ms): ${e.message}", e)
+                credentialError = credentialError ?: e
+            } catch (e: Exception) {
+                Log.w(TAG, "Secondary GetGoogleIdOption failed: ${e.message}", e)
+                credentialError = credentialError ?: e
             }
-            credentialError = credentialError ?: e
-        } catch (e: Exception) {
-            Log.w(TAG, "Secondary GetGoogleIdOption failed: ${e.message}", e)
-            credentialError = credentialError ?: e
         }
 
-        // 3. Tertiary Fallback: Classic Play Services Google Account Picker Intent (works on all OEMs/emulators)
+        // 3. Tertiary Fallback: Classic Play Services Google Account Picker Intent (reliable across all OEMs/Android versions)
         val primaryMsg = (credentialError?.localizedMessage ?: credentialError?.message ?: "").lowercase()
         val isExplicitOAuthTestingBlock = primaryMsg.contains("403") ||
             primaryMsg.contains("access_denied") ||
@@ -363,9 +406,9 @@ object GoogleAuthHelper {
             val request = GetCredentialRequest.Builder()
                 .addCredentialOption(googleIdOption)
                 .build()
-            val response = withTimeout(10_000L) {
+            val response = withTimeoutOrNull(10_000L) {
                 credentialManager.getCredential(uiContext, request)
-            }
+            } ?: return null
             handleCredentialResponse(context, response).getOrNull()
         } catch (_: Exception) {
             null
@@ -380,18 +423,29 @@ object GoogleAuthHelper {
         if (credential is CustomCredential &&
             credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
         ) {
-            val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-            val firebaseCredential = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
-            val authResult = withTimeout(15_000L) {
-                Firebase.auth.signInWithCredential(firebaseCredential).await()
+            return try {
+                val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
+                val firebaseCredential = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
+                val authResult = withTimeoutOrNull(FIREBASE_AUTH_TIMEOUT_MS) {
+                    Firebase.auth.signInWithCredential(firebaseCredential).await()
+                } ?: return Result.failure(
+                    IllegalStateException("Network timeout while signing in with Google. Check internet and tap Retry.")
+                )
+                val signedUser = authResult.user
+                    ?: return Result.failure(IllegalStateException("Firebase sign-in returned no user."))
+                val gmail = signedUser.email ?: googleIdTokenCredential.id
+                if (gmail.isNotBlank()) {
+                    DeviceRegistrationManager.setRegisteredGmail(context, gmail)
+                }
+                Result.success(signedUser)
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("Network timeout while signing in with Google. Check internet and tap Retry.", e))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "handleCredentialResponse failed", e)
+                Result.failure(e)
             }
-            val signedUser = authResult.user
-                ?: return Result.failure(IllegalStateException("Firebase sign-in returned no user."))
-            val gmail = signedUser.email ?: googleIdTokenCredential.id
-            if (gmail.isNotBlank()) {
-                DeviceRegistrationManager.setRegisteredGmail(context, gmail)
-            }
-            return Result.success(signedUser)
         }
         return Result.failure(IllegalStateException("Unsupported credential type returned."))
     }
@@ -406,14 +460,16 @@ object GoogleAuthHelper {
             return Result.failure(IllegalArgumentException("Valid email and password (minimum 6 characters) are required."))
         }
         return try {
-            val authResult = withTimeout(15_000L) {
+            val authResult = withTimeoutOrNull(FIREBASE_AUTH_TIMEOUT_MS) {
                 Firebase.auth.createUserWithEmailAndPassword(cleanEmail, password).await()
-            }
+            } ?: return Result.failure(IllegalStateException("Network timeout while creating account. Check internet and retry."))
             val user = authResult.user
                 ?: return Result.failure(IllegalStateException("Account creation returned no user."))
             runCatching { user.sendEmailVerification() }
             DeviceRegistrationManager.setRegisteredGmail(context, user.email ?: cleanEmail)
             Result.success(user)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Network timeout while creating account. Check internet and retry.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -432,13 +488,15 @@ object GoogleAuthHelper {
             return Result.failure(IllegalArgumentException("Email and password are required."))
         }
         return try {
-            val authResult = withTimeout(15_000L) {
+            val authResult = withTimeoutOrNull(FIREBASE_AUTH_TIMEOUT_MS) {
                 Firebase.auth.signInWithEmailAndPassword(cleanEmail, password).await()
-            }
+            } ?: return Result.failure(IllegalStateException("Network timeout while signing in. Check internet and retry."))
             val user = authResult.user
                 ?: return Result.failure(IllegalStateException("Email sign-in returned no user."))
             DeviceRegistrationManager.setRegisteredGmail(context, user.email ?: cleanEmail)
             Result.success(user)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Network timeout while signing in. Check internet and retry.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -453,10 +511,13 @@ object GoogleAuthHelper {
             return Result.failure(IllegalArgumentException("Enter your email address first."))
         }
         return try {
-            withTimeout(15_000L) {
+            withTimeoutOrNull(FIREBASE_AUTH_TIMEOUT_MS) {
                 Firebase.auth.sendPasswordResetEmail(cleanEmail).await()
-            }
+                Unit
+            } ?: return Result.failure(IllegalStateException("Network timeout while sending reset email. Check internet and retry."))
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Network timeout while sending reset email. Check internet and retry.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

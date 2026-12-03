@@ -92,19 +92,31 @@ class CloudSyncWorker(
                                         DeviceRegistrationManager.setLastDriveUploadedHash(applicationContext, fp)
                                         DeviceRegistrationManager.setLastDriveSync(applicationContext, System.currentTimeMillis(), null)
                                     }.onFailure { err ->
-                                        if (err is DriveAuthExpiredException) {
-                                            DeviceRegistrationManager.setDriveAuthorized(applicationContext, false)
-                                            DeviceRegistrationManager.setLastDriveSync(
-                                                applicationContext,
-                                                0L,
-                                                "Google Account Reconnection Required"
-                                            )
-                                        } else {
-                                            DeviceRegistrationManager.setLastDriveSync(
-                                                applicationContext,
-                                                0L,
-                                                err.localizedMessage ?: "Drive backup failed"
-                                            )
+                                        when (err) {
+                                            is DriveAuthExpiredException -> {
+                                                driveMgr.clearCachedDriveToken(applicationContext, tok.accessToken)
+                                                DeviceRegistrationManager.setDriveAuthorized(applicationContext, false)
+                                                DeviceRegistrationManager.setLastDriveSync(
+                                                    applicationContext,
+                                                    0L,
+                                                    "Google Account Reconnection Required"
+                                                )
+                                            }
+                                            is DriveApiDisabledException -> {
+                                                DeviceRegistrationManager.setDriveAuthorized(applicationContext, false)
+                                                DeviceRegistrationManager.setLastDriveSync(
+                                                    applicationContext,
+                                                    0L,
+                                                    err.localizedMessage ?: "Google Drive API is not enabled in Cloud Console"
+                                                )
+                                            }
+                                            else -> {
+                                                DeviceRegistrationManager.setLastDriveSync(
+                                                    applicationContext,
+                                                    0L,
+                                                    err.localizedMessage ?: "Drive backup failed"
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -140,6 +152,13 @@ class CloudSyncWorker(
                             applicationContext,
                             0L,
                             "Google Account Reconnection Required"
+                        )
+                    } catch (e: DriveApiDisabledException) {
+                        DeviceRegistrationManager.setDriveAuthorized(applicationContext, false)
+                        DeviceRegistrationManager.setLastDriveSync(
+                            applicationContext,
+                            0L,
+                            e.localizedMessage ?: "Google Drive API is not enabled in Cloud Console"
                         )
                     } catch (e: Exception) {
                         Log.w(TAG, "CloudSyncWorker Drive notice: ${e.message}")

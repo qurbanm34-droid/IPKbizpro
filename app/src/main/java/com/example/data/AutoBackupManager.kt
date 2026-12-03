@@ -2,6 +2,8 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -69,6 +71,10 @@ object AutoBackupManager {
             ?: emptyList()
     }
 
+    suspend fun listAutoBackupFilesAsync(context: Context): List<File> = withContext(Dispatchers.IO) {
+        listAutoBackupFiles(context)
+    }
+
     fun writeProtectedPrivateBackup(file: File, rawBackupJson: String) {
         val verifiedJson = BackupIntegrityHelper.wrapWithIntegrityEnvelope(rawBackupJson)
         val encrypted = BackupIntegrityHelper.encryptPrivateBackup(verifiedJson)
@@ -91,8 +97,8 @@ object AutoBackupManager {
     suspend fun createPreRestoreSafetyBackup(
         context: Context,
         repository: VyaparRepository
-    ): Result<File> {
-        return try {
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
             val content = repository.createBackupContent()
             val json = BackupManager.generateBackupJson(content)
             val dir = getAutoBackupsDirectory(context)
@@ -115,8 +121,8 @@ object AutoBackupManager {
     suspend fun performBackupNow(
         context: Context,
         repository: VyaparRepository
-    ): AutoBackupResult {
-        return try {
+    ): AutoBackupResult = withContext(Dispatchers.IO) {
+        try {
             val content = repository.createBackupContent()
             val rawJson = BackupManager.generateBackupJson(content)
             val signedJson = BackupIntegrityHelper.wrapWithIntegrityEnvelope(rawJson)
@@ -165,9 +171,9 @@ object AutoBackupManager {
     suspend fun checkAndPerformScheduledBackup(
         context: Context,
         repository: VyaparRepository
-    ): AutoBackupResult? {
+    ): AutoBackupResult? = withContext(Dispatchers.IO) {
         if (!isAutoBackupEnabled(context)) {
-            return AutoBackupResult.Skipped("Auto backup is disabled")
+            return@withContext AutoBackupResult.Skipped("Auto backup is disabled")
         }
 
         val lastTime = getLastBackupTimestamp(context)
@@ -176,9 +182,9 @@ object AutoBackupManager {
 
         // If never backed up, or interval has passed
         if (lastTime == 0L || (now - lastTime) >= intervalMs) {
-            return performBackupNow(context, repository)
+            return@withContext performBackupNow(context, repository)
         }
 
-        return AutoBackupResult.Skipped("Scheduled interval has not elapsed yet")
+        AutoBackupResult.Skipped("Scheduled interval has not elapsed yet")
     }
 }

@@ -448,20 +448,23 @@ fun SyncBackupScreen(
                 connectivityStatus == ConnectivityStatus.NO_NETWORK ||
                 connectivityStatus == ConnectivityStatus.NO_INTERNET_ON_NETWORK ||
                 cloudSyncState == CloudSyncState.OFFLINE
-            val isAuthReconnectRequired = (firebaseUser != null && (
-                driveNeedsConsent ||
-                    (lastDriveSyncError?.contains("Reconnect", ignoreCase = true) == true) ||
+            val isDriveApiDisabled = lastDriveSyncError?.contains("Google Drive API is not enabled", ignoreCase = true) == true ||
+                lastDriveSyncError?.contains("Cloud Console", ignoreCase = true) == true
+            val isAuthReconnectRequired = (firebaseUser != null && !isDriveApiDisabled && (
+                (lastDriveSyncError?.contains("Reconnect", ignoreCase = true) == true) ||
                     (lastDriveSyncError?.contains("Testing", ignoreCase = true) == true) ||
-                    (lastDriveSyncError?.contains("403", ignoreCase = true) == true)
+                    (lastDriveSyncError?.contains("403", ignoreCase = true) == true) ||
+                    (lastDriveSyncError?.contains("permission expired", ignoreCase = true) == true)
                 )) || googleAuthDiagnostic != null
+            val isDriveConsentPending = firebaseUser != null && !isDriveApiDisabled && !isAuthReconnectRequired && driveNeedsConsent
             val containerColor = when {
                 cloudSyncState == CloudSyncState.FAILED || failedSyncCount > 0 || isAuthReconnectRequired -> adaptiveDangerContainer()
-                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 -> adaptiveWarningContainer()
+                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 || isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningContainer()
                 else -> adaptiveSuccessContainer()
             }
             val statusTint = when {
                 cloudSyncState == CloudSyncState.FAILED || failedSyncCount > 0 || isAuthReconnectRequired -> adaptiveDangerText()
-                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 -> adaptiveWarningText()
+                effectivelyOffline || connectivityStatus == ConnectivityStatus.SERVER_UNREACHABLE || pendingSyncCount > 0 || autoSyncCountdownSec > 0 || isDriveApiDisabled || isDriveConsentPending -> adaptiveWarningText()
                 else -> adaptiveSuccessText()
             }
             val syncBadge = when {
@@ -478,8 +481,11 @@ fun SyncBackupScreen(
             val backupStatusLabel = when {
                 isDriveSyncing -> "Backup In Progress"
                 isAuthReconnectRequired -> "Google Account Reconnection Required"
-                !lastDriveSyncError.isNullOrBlank() -> "Backup Failed"
+                isDriveApiDisabled -> "Cloud Vault Active (Drive API Optional)"
+                isDriveConsentPending -> "Cloud Vault Active (Tap Allow for Google Drive)"
+                !lastDriveSyncError.isNullOrBlank() -> "Backup Notice"
                 lastDriveSyncTime > 0L -> "Backup Completed Successfully"
+                lastCloudSyncTime > 0L || lastEscrowSyncTime > 0L -> "Cloud Vault Active (Drive Optional)"
                 else -> "Pending first online backup"
             }
 
@@ -614,13 +620,14 @@ fun SyncBackupScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = when {
                                             firebaseUser == null -> adaptiveBrandAccent()
-                                            isAuthReconnectRequired || (!isDriveSyncing && !lastDriveSyncError.isNullOrBlank()) -> adaptiveDangerText()
+                                            isAuthReconnectRequired -> adaptiveDangerText()
+                                            isDriveApiDisabled || (!isDriveSyncing && !lastDriveSyncError.isNullOrBlank()) -> adaptiveWarningText()
                                             isDriveSyncing -> adaptiveBrandAccent()
                                             else -> adaptiveSuccessText()
                                         }
                                     )
                                     Text(
-                                        text = "Last Drive Backup: $vaultTimeText • Drive Auto-Backup: ${if (isDriveAuthorized) "Connected" else if (autoDriveSyncEnabled) "Pending Consent" else "Off"}",
+                                        text = "Last Drive Backup: $vaultTimeText • Drive Auto-Backup: ${if (isDriveAuthorized) "Connected" else if (isDriveApiDisabled) "Cloud Vault Active" else if (autoDriveSyncEnabled) "Optional (Tap Backup)" else "Off"}",
                                         fontSize = 11.sp,
                                         color = adaptiveSecondaryText()
                                     )
@@ -637,33 +644,83 @@ fun SyncBackupScreen(
                                 Text(
                                     text = "Cloud / Drive Info: ${lastDriveSyncError ?: "Google Account Reconnection Required"}",
                                     fontSize = 11.sp,
-                                    color = adaptiveDangerText(),
+                                    color = if (isAuthReconnectRequired) adaptiveDangerText() else adaptiveWarningText(),
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
                             if (isAuthReconnectRequired) {
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.backupToGoogleDrive { intentSender ->
-                                            pendingDriveRestoreIntent = false
-                                            driveConsentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 42.dp)
-                                        .testTag("reconnect_google_drive_button"),
-                                    border = BorderStroke(1.2.dp, adaptiveDangerText()),
-                                    shape = RoundedCornerShape(10.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = adaptiveDangerText(), modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Reconnect Google Account (Drive Permission)",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = adaptiveDangerText()
-                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.reconnectGoogleDrivePermission(context) { intentSender ->
+                                                pendingDriveRestoreIntent = false
+                                                driveConsentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 42.dp)
+                                            .testTag("reconnect_google_drive_button"),
+                                        border = BorderStroke(1.2.dp, adaptiveDangerText()),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, tint = adaptiveDangerText(), modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Reconnect Google Account (Drive Permission)",
+                                            fontSize = 11.sp,
+                                            lineHeight = 14.sp,
+                                            maxLines = 2,
+                                            fontWeight = FontWeight.Bold,
+                                            color = adaptiveDangerText()
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.dismissDriveErrorNotice() },
+                                        modifier = Modifier.defaultMinSize(minHeight = 42.dp).testTag("dismiss_drive_notice_button")
+                                    ) {
+                                        Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = adaptiveDangerText())
+                                    }
+                                }
+                            } else if (isDriveConsentPending || !lastDriveSyncError.isNullOrBlank()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.reconnectGoogleDrivePermission(context) { intentSender ->
+                                                pendingDriveRestoreIntent = false
+                                                driveConsentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 40.dp)
+                                            .testTag("retry_drive_permission_button"),
+                                        border = BorderStroke(1.dp, adaptiveBrandAccent()),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, tint = adaptiveBrandAccent(), modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isDriveConsentPending) "Allow Google Drive Backup" else "Retry Drive Backup",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = adaptiveBrandAccent()
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.dismissDriveErrorNotice() },
+                                        modifier = Modifier.defaultMinSize(minHeight = 40.dp).testTag("dismiss_drive_notice_button")
+                                    ) {
+                                        Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         }

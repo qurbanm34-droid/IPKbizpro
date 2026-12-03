@@ -78,6 +78,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -138,26 +139,30 @@ fun DeviceOnboardingScreen(
     val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
     val pairingUiStatus by viewModel.pairingUiStatus.collectAsStateWithLifecycle()
     val googleAuthDiagnostic by viewModel.googleAuthDiagnostic.collectAsStateWithLifecycle()
+    val isGoogleSigningIn by viewModel.isGoogleSignInInProgress.collectAsStateWithLifecycle()
     val firebaseUser by remember { Firebase.auth.authStateFlow() }
         .collectAsStateWithLifecycle(initialValue = try { Firebase.auth.currentUser } catch (_: Exception) { null })
 
     // 0 = Sign Up (New Registration), 1 = Sign In (Existing Account), 2 = Link Existing Device, 3 = Free Offline Mode
-    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
     LaunchedEffect(initialTab) {
         selectedTab = initialTab.coerceIn(0, 3)
+    }
+    LaunchedEffect(selectedTab) {
+        viewModel.setCurrentOnboardingTab(selectedTab)
     }
 
     // ---------------------------------------------
     // Tab 1: Sign In / Existing Account State
     // ---------------------------------------------
-    var loginPhone by remember { mutableStateOf("") }
-    var loginOtpInput by remember { mutableStateOf("") }
-    var isLoginOtpSent by remember { mutableStateOf(false) }
+    var loginPhone by rememberSaveable { mutableStateOf("") }
+    var loginOtpInput by rememberSaveable { mutableStateOf("") }
+    var isLoginOtpSent by rememberSaveable { mutableStateOf(false) }
     var isLoginSending by remember { mutableStateOf(false) }
     var isGmailRecovering by remember { mutableStateOf(false) }
     var loginResendTimer by remember { mutableIntStateOf(0) }
-    var lastLoginSecretOtp by remember { mutableStateOf("") }
-    var loginLookupError by remember { mutableStateOf<String?>(null) }
+    var lastLoginSecretOtp by rememberSaveable { mutableStateOf("") }
+    var loginLookupError by rememberSaveable { mutableStateOf<String?>(null) }
 
     val publicDownloadBackups by viewModel.publicDownloadBackups.collectAsStateWithLifecycle()
     var pendingDownloadsRestoreJson by remember { mutableStateOf<String?>(null) }
@@ -194,21 +199,25 @@ fun DeviceOnboardingScreen(
     // ---------------------------------------------
     // Tab 0: New Business Registration (Sign Up) State
     // ---------------------------------------------
-    var regShopName by remember { mutableStateOf("") }
-    var regOwnerName by remember { mutableStateOf("") }
-    var regPhone by remember { mutableStateOf("") }
-    var regGmail by remember { mutableStateOf(firebaseUser?.email ?: "") }
-    var regOtpInput by remember { mutableStateOf("") }
-    var isRegOtpSent by remember { mutableStateOf(false) }
+    var regShopName by rememberSaveable { mutableStateOf("") }
+    var regOwnerName by rememberSaveable { mutableStateOf("") }
+    var regPhone by rememberSaveable { mutableStateOf("") }
+    var regGmail by rememberSaveable { mutableStateOf(firebaseUser?.email ?: "") }
+    var regOtpInput by rememberSaveable { mutableStateOf("") }
+    var isRegOtpSent by rememberSaveable { mutableStateOf(false) }
     var isRegSending by remember { mutableStateOf(false) }
     var regResendTimer by remember { mutableIntStateOf(0) }
-    var lastRegSecretOtp by remember { mutableStateOf("") }
-    var regDuplicateError by remember { mutableStateOf<String?>(null) }
+    var lastRegSecretOtp by rememberSaveable { mutableStateOf("") }
+    var regDuplicateError by rememberSaveable { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(firebaseUser?.email) {
-        val mail = firebaseUser?.email
-        if (!mail.isNullOrBlank() && regGmail.isBlank()) {
+    LaunchedEffect(firebaseUser?.email, firebaseUser?.displayName) {
+        val mail = firebaseUser?.email?.trim().orEmpty()
+        if (mail.isNotBlank()) {
             regGmail = mail
+        }
+        val dName = firebaseUser?.displayName?.trim().orEmpty()
+        if (dName.isNotBlank() && regOwnerName.isBlank()) {
+            regOwnerName = dName
         }
     }
 
@@ -222,22 +231,22 @@ fun DeviceOnboardingScreen(
     // ---------------------------------------------
     // Tab 2: Link 2nd / 3rd Counter Device State
     // ---------------------------------------------
-    var secondaryPhone by remember { mutableStateOf("03001234567") }
-    var secondaryDeviceName by remember { mutableStateOf("Counter Mobile 2") }
-    var secondaryUserName by remember { mutableStateOf("") }
+    var secondaryPhone by rememberSaveable { mutableStateOf("03001234567") }
+    var secondaryDeviceName by rememberSaveable { mutableStateOf("Counter Mobile 2") }
+    var secondaryUserName by rememberSaveable { mutableStateOf("") }
     var offlineRequestCode by remember {
         mutableStateOf(
             OfflineSmsPairingCodec.getOrCreatePersistentRequestCode(context, secondaryPhone, secondaryDeviceName).requestCode
         )
     }
-    var pairingOtpInput by remember { mutableStateOf("") }
-    var isPairingRequested by remember { mutableStateOf(false) }
+    var pairingOtpInput by rememberSaveable { mutableStateOf("") }
+    var isPairingRequested by rememberSaveable { mutableStateOf(false) }
     var isPairingSending by remember { mutableStateOf(false) }
     var pairingResendTimer by remember { mutableIntStateOf(0) }
-    var lastPairingSecretOtp by remember { mutableStateOf("") }
-    var directPinInput by remember { mutableStateOf("") }
+    var lastPairingSecretOtp by rememberSaveable { mutableStateOf("") }
+    var directPinInput by rememberSaveable { mutableStateOf("") }
     var isConnectingDirectPin by remember { mutableStateOf(false) }
-    var useShowBarcodeMode by remember { mutableStateOf(false) }
+    var useShowBarcodeMode by rememberSaveable { mutableStateOf(false) }
     var showQrScannerModal by remember { mutableStateOf(false) }
     var isConnectingLan by remember { mutableStateOf(false) }
     val newDevLanPin = remember { WifiPairingManager.generateSixDigitPin() }
@@ -965,20 +974,38 @@ fun DeviceOnboardingScreen(
                     )
 
                     if (firebaseUser == null) {
-                        OutlinedButton(
-                            onClick = { viewModel.connectGoogleAccount(context) },
-                            modifier = Modifier.fillMaxWidth().testTag("reg_connect_gmail_button"),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Google Account سے آٹو پُر / لنک کریں", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { viewModel.connectGoogleAccount(context) },
+                                enabled = !isGoogleSigningIn,
+                                modifier = Modifier.fillMaxWidth().testTag("reg_connect_gmail_button"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                if (isGoogleSigningIn) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Google Sign-In ہو رہا ہے...", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                } else {
+                                    Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Google Account سے آٹو پُر / لنک کریں", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.launchLegacyGoogleAccountPicker(context, switchAccount = false) },
+                                enabled = !isGoogleSigningIn,
+                                modifier = Modifier.fillMaxWidth().testTag("reg_google_account_picker_button"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Google Account Picker (متبادل لاگ ان)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
-                    } else if (!firebaseUser!!.isEmailVerified) {
+                    } else {
                         Surface(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().testTag("reg_gmail_connected_banner"),
                             shape = RoundedCornerShape(10.dp),
-                            color = adaptiveWarningContainer()
+                            color = adaptiveSuccessContainer(),
+                            border = BorderStroke(1.dp, EmeraldProfit.copy(alpha = 0.45f))
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -986,20 +1013,74 @@ fun DeviceOnboardingScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Gmail تصدیق باقی ہے: ${firebaseUser?.email ?: regGmail}",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = adaptiveWarningText(),
+                                    text = "✅ Gmail Connected: ${firebaseUser?.email ?: regGmail}",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = adaptiveSuccessText(),
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(
-                                    onClick = {
-                                        firebaseUser?.sendEmailVerification()
-                                        Toast.makeText(context, "📧 Email Verification لنک بھیج دیا گیا ہے!", Toast.LENGTH_SHORT).show()
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    onClick = { viewModel.launchLegacyGoogleAccountPicker(context, switchAccount = true) },
+                                    enabled = !isGoogleSigningIn,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.testTag("reg_switch_gmail_button")
                                 ) {
-                                    Text("Send Link", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("Switch", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        if (!firebaseUser!!.isEmailVerified) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = adaptiveWarningContainer()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Gmail تصدیق باقی ہے: ${firebaseUser?.email ?: regGmail}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = adaptiveWarningText(),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            firebaseUser?.sendEmailVerification()
+                                            Toast.makeText(context, "📧 Email Verification لنک بھیج دیا گیا ہے!", Toast.LENGTH_SHORT).show()
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Send Link", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (googleAuthDiagnostic != null) {
+                        val diag = googleAuthDiagnostic!!
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().testTag("reg_inline_google_diagnostic"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = adaptiveDangerContainer(),
+                            border = BorderStroke(1.dp, adaptiveDangerText().copy(alpha = 0.4f))
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = diag.userMessage,
+                                    fontSize = 11.sp,
+                                    color = adaptiveDangerText(),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                TextButton(
+                                    onClick = { viewModel.clearGoogleAuthDiagnostic() },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Clear Error", fontSize = 11.sp, color = adaptiveDangerText(), fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -1314,13 +1395,30 @@ fun DeviceOnboardingScreen(
                                 )
                                 Button(
                                     onClick = { viewModel.connectGoogleAccount(context) },
+                                    enabled = !isGoogleSigningIn,
                                     colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("onboarding_connect_google_button"),
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text("☁️ Connect Google Account (Any Network / Data)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    if (isGoogleSigningIn) {
+                                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Signing in...", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    } else {
+                                        Text("☁️ Connect Google Account (Any Network / Data)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.launchLegacyGoogleAccountPicker(context, switchAccount = false) },
+                                    enabled = !isGoogleSigningIn,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("onboarding_legacy_picker_button"),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text("Google Account Picker (متبادل لاگ ان)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }

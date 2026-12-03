@@ -1,6 +1,11 @@
 package com.example
 
+import com.example.data.cloud.CloudSyncErrorClassifier
+import com.example.data.cloud.DriveApiDisabledException
+import com.example.data.cloud.DriveAuthExpiredException
+import com.example.data.cloud.GoogleDriveSyncManager
 import com.example.util.AccountLookupValidator
+import com.example.util.AppLockManager
 import com.example.util.BackupSummaryFormatter
 import com.example.util.GoogleAuthErrorKind
 import com.example.util.GoogleAuthHelper
@@ -12,12 +17,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Pure-JVM verification suite for v1.6.0 (versionCode 16) production updates:
+ * Pure-JVM verification suite for v1.6.x production updates:
  * - BackupSummaryFormatter byte sizing (0 B, B, KB, MB), storage locations, latest timestamp
  * - AccountLookupValidator email & Pakistani phone normalization + duplicate detection
  * - InviteExpiryHelper 5-minute TTL (300,000 ms), expiration check, countdown formatting
  * - GoogleAuthHelper diagnostics for OAuth Testing Mode / verification blocks & disabled providers
  * - Verification that legacy Local LAN Auto-Sync remains disabled
+ * - GoogleDriveSyncManager 403 JSON parsing & CloudSyncErrorClassifier non-retryable loop guards
  */
 class MasterV159VerificationTest {
 
@@ -123,5 +129,97 @@ class MasterV159VerificationTest {
     @Test
     fun lanAutoSync_remainsDisabledForStability() {
         assertFalse(LanAutoSyncManager.IS_LAN_AUTO_SYNC_ENABLED)
+    }
+
+    @Test
+    fun parseDriveHttpError_classifies403DisabledAndAuthAndNeverLeaksRawJson() {
+        val apiDisabledJson = """
+            {
+              "error": {
+                "code": 403,
+                "message": "Google Drive API has not been used in project 330659791670 before or it is disabled.",
+                "errors": [
+                  {
+                    "message": "Google Drive API has not been used in project 330659791670 before or it is disabled.",
+                    "domain": "usageLimits",
+                    "reason": "accessNotConfigured"
+                  }
+                ],
+                "status": "PERMISSION_DENIED"
+              }
+            }
+        """.trimIndent()
+        val apiDisabledErr = GoogleDriveSyncManager.parseDriveHttpError(403, apiDisabledJson)
+        assertTrue(apiDisabledErr is DriveApiDisabledException)
+        assertFalse(apiDisabledErr.message.orEmpty().contains("{\"error\""))
+        assertFalse(CloudSyncErrorClassifier.isRetryableException(apiDisabledErr))
+        assertTrue(CloudSyncErrorClassifier.isNonRetryableErrorMessage(apiDisabledErr.message))
+
+        val insufficientScopeJson = """
+            {
+              "error": {
+                "code": 403,
+                "message": "Insufficient Permission: Request had insufficient authentication scopes.",
+                "errors": [{ "reason": "insufficientPermissions" }]
+              }
+            }
+        """.trimIndent()
+        val authErr = GoogleDriveSyncManager.parseDriveHttpError(403, insufficientScopeJson)
+        assertTrue(authErr is DriveAuthExpiredException)
+        assertFalse(CloudSyncErrorClassifier.isRetryableException(authErr))
+        assertTrue(CloudSyncErrorClassifier.isNonRetryableErrorMessage(authErr.message))
+
+        val testingModeErr = GoogleDriveSyncManager.parseDriveHttpError(
+            403,
+            """{"error":{"code":403,"message":"access_denied: app is in testing mode","errors":[{"reason":"access_denied"}]}}"""
+        )
+        assertTrue(testingModeErr is DriveAuthExpiredException)
+        assertTrue(testingModeErr.message.orEmpty().contains("403"))
+        assertTrue(CloudSyncErrorClassifier.isNonRetryableErrorMessage(testingModeErr.message))
+
+        val truncatedJsonErr = GoogleDriveSyncManager.parseDriveHttpError(403, """{"error":{""")
+        assertFalse(truncatedJsonErr.message.orEmpty().contains("{\"error\""))
+        assertTrue(CloudSyncErrorClassifier.isNonRetryableErrorMessage(truncatedJsonErr.message))
+    }
+
+    @Test
+    fun appLockManager_suppressesRelockOnlyDuringActiveExternalAuthWindow() {
+        val now = 1_700_000_000_000L
+        assertFalse(AppLockManager.shouldSuppressRelockForExternalAuth(0L, now))
+        assertTrue(AppLockManager.shouldSuppressRelockForExternalAuth(now - 5_000L, now))
+        assertTrue(
+            AppLockManager.shouldSuppressRelockForExternalAuth(
+                now - AppLockManager.EXTERNAL_AUTH_SUPPRESSION_WINDOW_MS,
+                now
+            )
+        )
+        assertFalse(
+            AppLockManager.shouldSuppressRelockForExternalAuth(
+                now - AppLockManager.EXTERNAL_AUTH_SUPPRESSION_WINDOW_MS - 1L,
+                now
+            )
+        )
+    }
+
+    @Test
+    fun googleAuthHelper_handlesPickerCancellationPlatformAbortAndDiagnostics() {
+        assertTrue(GoogleAuthHelper.isPlatformOrCooldownCancellation(IllegalStateException("")))
+        assertTrue(GoogleAuthHelper.isPlatformOrCooldownCancellation(IllegalStateException("Reauth failed for account")))
+        assertTrue(GoogleAuthHelper.isPlatformOrCooldownCancellation(IllegalStateException("Error 16 from GMS")))
+        assertFalse(GoogleAuthHelper.isPlatformOrCooldownCancellation(IllegalStateException("User clicked back")))
+
+        // android.app.Activity.RESULT_CANCELED == 0, RESULT_OK == -1
+        assertTrue(GoogleAuthHelper.shouldTreatLegacyResultAsCancelled(resultCode = 0, dataNull = true))
+        assertFalse(GoogleAuthHelper.shouldTreatLegacyResultAsCancelled(resultCode = 0, dataNull = false))
+        assertFalse(GoogleAuthHelper.shouldTreatLegacyResultAsCancelled(resultCode = -1, dataNull = false))
+
+        val networkDiag = GoogleAuthHelper.diagnoseAuthError(IllegalStateException("Network timeout while signing in"))
+        assertEquals(GoogleAuthErrorKind.NETWORK_UNAVAILABLE, networkDiag.kind)
+
+        val cancelDiag = GoogleAuthHelper.diagnoseAuthError(IllegalStateException("status 12501 cancel"))
+        assertEquals(GoogleAuthErrorKind.CANCELLED, cancelDiag.kind)
+
+        val configDiag = GoogleAuthHelper.diagnoseAuthError(IllegalStateException("DEVELOPER_ERROR status code: 10"))
+        assertEquals(GoogleAuthErrorKind.TESTING_MODE_OR_CONFIG_BLOCK, configDiag.kind)
     }
 }

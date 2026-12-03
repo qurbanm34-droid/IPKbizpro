@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import com.example.BuildConfig
 import java.io.File
 import com.example.data.dao.VyaparDao
@@ -603,11 +605,13 @@ abstract class AppDatabase : RoomDatabase() {
         private fun createPreUpgradeSafetyBackupIfNeeded(context: Context) {
             try {
                 val appCtx = context.applicationContext
-                val dbFile = appCtx.getDatabasePath(DB_NAME)
                 val prefs = appCtx.getSharedPreferences(DB_GUARD_PREFS, Context.MODE_PRIVATE)
                 val lastVersion = prefs.getInt(KEY_LAST_DB_APP_VERSION, 0)
                 val currentVersion = BuildConfig.VERSION_CODE
-                if (dbFile.exists() && dbFile.length() > 0L && lastVersion != currentVersion) {
+                if (lastVersion == currentVersion) return
+
+                val dbFile = appCtx.getDatabasePath(DB_NAME)
+                if (dbFile.exists() && dbFile.length() > 0L) {
                     val backupDir = File(appCtx.filesDir, "migration_safety_backups").apply {
                         if (!exists()) mkdirs()
                     }
@@ -632,22 +636,50 @@ abstract class AppDatabase : RoomDatabase() {
                         }
                     }
                 }
-                if (lastVersion != currentVersion) {
-                    prefs.edit().putInt(KEY_LAST_DB_APP_VERSION, currentVersion).apply()
-                }
+                prefs.edit().putInt(KEY_LAST_DB_APP_VERSION, currentVersion).apply()
             } catch (_: Exception) {
                 // Best-effort safety snapshot; never block database opening
             }
         }
 
+        private fun preUpgradeOpenHelperFactory(appCtx: Context): SupportSQLiteOpenHelper.Factory {
+            val baseFactory = FrameworkSQLiteOpenHelperFactory()
+            return SupportSQLiteOpenHelper.Factory { configuration ->
+                val delegate = baseFactory.create(configuration)
+                object : SupportSQLiteOpenHelper by delegate {
+                    @Volatile
+                    private var backupChecked = false
+
+                    override val writableDatabase: SupportSQLiteDatabase
+                        get() {
+                            if (!backupChecked) {
+                                backupChecked = true
+                                createPreUpgradeSafetyBackupIfNeeded(appCtx)
+                            }
+                            return delegate.writableDatabase
+                        }
+
+                    override val readableDatabase: SupportSQLiteDatabase
+                        get() {
+                            if (!backupChecked) {
+                                backupChecked = true
+                                createPreUpgradeSafetyBackupIfNeeded(appCtx)
+                            }
+                            return delegate.readableDatabase
+                        }
+                }
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                createPreUpgradeSafetyBackupIfNeeded(context)
+                val appCtx = context.applicationContext
                 val instance = Room.databaseBuilder(
-                    context.applicationContext,
+                    appCtx,
                     AppDatabase::class.java,
                     DB_NAME
                 )
+                    .openHelperFactory(preUpgradeOpenHelperFactory(appCtx))
                     .addMigrations(
                         MIGRATION_1_2,
                         MIGRATION_2_3,
